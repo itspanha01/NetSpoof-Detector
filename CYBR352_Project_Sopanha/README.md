@@ -98,7 +98,7 @@ Network interface to monitor [default eth0]: wlan9
 | `dhcp_monitor` | Sniffs DHCP server replies, alerts if >1 distinct server IP | interface, duration | alerts to log |
 | `dns_monitor` | Sniffs DNS responses, alerts on conflicting answers per transaction ID | interface, duration | alerts to log |
 | `dns_crosscheck` | Actively resolves a domain via system + trusted resolver and compares | domain name | alert on mismatch |
-| `run_all` | Runs all three passive monitors concurrently | interface, duration | consolidated log |
+| `run_all` | Runs ARP, then DHCP, then DNS monitor in sequence (each for the given duration) | interface, duration | consolidated log |
 
 ## 6. Testing Setup (Kali + Metasploitable2 lab)
 

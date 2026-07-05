@@ -1,7 +1,8 @@
 # Code Walkthrough — `netspoof_detector.sh`
 
-Line-by-line/block-by-block explanation of the script. Line numbers refer to
-the current version of `netspoof_detector.sh`.
+Line-by-line/block-by-block explanation of the script, written for someone
+who knows basic Bash (variables, `if`, `for`/`while`, functions, pipes) but
+hasn't necessarily seen every idiom used here yet.
 
 ---
 
@@ -9,10 +10,10 @@ the current version of `netspoof_detector.sh`.
 
 ```mermaid
 flowchart TD
-    Start([Script starts]) --> Header["set -euo pipefail<br/>(lines 1-16)"]
-    Header --> Config["Global config + logging helpers<br/>(lines 18-32)"]
-    Config --> Main["main()<br/>(line 276)"]
-    Main --> DepsCheck{"check_deps<br/>all tools present?"}
+    Start([Script starts]) --> Header["set -euo pipefail<br/>(safety net)"]
+    Header --> Config["Global config + logging helpers"]
+    Config --> Main["main()"]
+    Main --> DepsCheck{"check_deps:<br/>all tools present?"}
     DepsCheck -- No --> ExitDep["exit 1"]
     DepsCheck -- Yes --> IfaceDetect["detect_iface + validate_iface"]
     IfaceDetect --> Menu["show_menu / read choice"]
@@ -21,7 +22,7 @@ flowchart TD
     Menu -->|2| DHCP["dhcp_monitor()"]
     Menu -->|3| DNS["dns_monitor()"]
     Menu -->|4| Cross["dns_crosscheck()"]
-    Menu -->|5| All["run_all()<br/>(ARP + DHCP + DNS in parallel)"]
+    Menu -->|5| All["run_all()<br/>(ARP, then DHCP, then DNS)"]
     Menu -->|0| Exit([Exit 0])
 
     ARP --> Menu
@@ -31,500 +32,477 @@ flowchart TD
     All --> Menu
 ```
 
-Every monitor function follows the same shape: `require_root` →
-`check_deps` → run `tcpdump` for a bounded `timeout` → parse each line with
-a regex → update state → alert or log info → print a summary. Once you
-understand that shape for the ARP module, the DHCP and DNS modules are the
-same pattern applied to a different packet filter and a different alert
-condition.
+**Every monitor function follows the same two-step shape**, which is the
+key idea to hold onto while reading the rest of this doc:
+
+```mermaid
+flowchart LR
+    A["Step 1: Capture<br/>tcpdump runs for N seconds,<br/>output saved to a temp file"] --> B["Step 2: Analyze<br/>grep/awk/sort/uniq pull out<br/>the fields we care about,<br/>then plain if/case logic decides<br/>whether to alert"]
+```
+
+Instead of trying to react to packets *as they arrive* (which needs more
+advanced Bash — live streaming, regex capture groups, associative arrays),
+this script simply **records traffic for a fixed window, then reads the
+recording back like a normal text file** with tools you'd use on any log
+file: `grep`, `awk`, `sort`, `uniq`, `cut`. That trade-off costs a small
+delay (you see results only after the window ends, not instantly), but it
+keeps every module readable with beginner-level tools.
 
 ---
 
-## Header & Safety Net (lines 1–16)
+## Header & Safety Net
 
 ```bash
-1   #!/bin/bash
+#!/bin/bash
 ```
-Shebang — tells the OS to run this file with `bash`, regardless of the
-user's default shell.
+Shebang — tells the OS to run this file with `bash`.
 
 ```bash
-2-14  # comment block
+set -euo pipefail
 ```
-File-level documentation: what the script does and the fact it needs root.
-Not executed, just for readers.
-
-```bash
-16  set -euo pipefail
-```
-The three safety flags required by the assignment:
-- `-e` — exit immediately if any command returns non-zero (so a failed
-  `tcpdump` or `dig` doesn't get silently ignored).
-- `-u` — treat any reference to an unset variable as an error, instead of
-  silently expanding to an empty string (catches typos like `$IFACE` vs
-  `$iface`).
-- `pipefail` — in a pipeline (`a | b`), the exit code is the *last* non-zero
-  status of any stage, not just `b`'s. Without this, `tcpdump ... | grep`
-  would report success even if `tcpdump` itself crashed.
+Three safety flags required by the assignment:
+- `-e` — exit immediately if any command fails, instead of plowing ahead.
+- `-u` — using an unset variable (e.g. a typo'd `$IFACE` instead of
+  `$iface`) is treated as an error rather than silently becoming an empty
+  string.
+- `pipefail` — in `a | b`, the exit status reflects a failure in **either**
+  stage, not just `b`. Without this, `tcpdump | grep` would report success
+  even if `tcpdump` itself crashed.
 
 ---
 
-## Global Configuration (lines 18–27)
+## Global Configuration
 
 ```bash
-19  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-```
-Computes the **absolute** directory the script lives in, regardless of
-where the user runs it from. `${BASH_SOURCE[0]}` is the script's own path;
-`dirname` strips the filename; `cd ... && pwd` resolves it to an absolute,
-symlink-free path. This is how the script avoids hardcoded paths (a rubric
-requirement).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_DIR="${SCRIPT_DIR}/logs"
+ARP_DB="${LOG_DIR}/arp_bindings.db"
+REPORT="${LOG_DIR}/report_$(date +%F_%H%M%S).log"
+TRUSTED_DNS="1.1.1.1"
+DEFAULT_DURATION=30
 
-```bash
-20  LOG_DIR="${SCRIPT_DIR}/logs"
-21  ARP_DB="${LOG_DIR}/arp_bindings.db"
-22  REPORT="${LOG_DIR}/report_$(date +%F_%H%M%S).log"
+mkdir -p "$LOG_DIR"
+touch "$ARP_DB"
 ```
-All derived from `SCRIPT_DIR` so the script works no matter the working
-directory. `REPORT` gets a fresh, timestamped filename every run
-(`date +%F_%H%M%S` → e.g. `2026-07-05_143210`), so old reports are never
-overwritten.
-
-```bash
-23  TRUSTED_DNS="1.1.1.1"
-24  DEFAULT_DURATION=30
-```
-Two tunables: the "known-good" resolver used for DNS cross-checks, and the
-default monitor duration if the user just hits Enter.
-
-```bash
-26  mkdir -p "$LOG_DIR"
-27  touch "$ARP_DB"
-```
-Ensures the log directory and the ARP baseline file exist before anything
-tries to write to them. `mkdir -p` is idempotent (no error if it already
-exists); `touch` creates an empty file only if missing.
+- `${BASH_SOURCE[0]}` is this script's own path; wrapping it in
+  `dirname ... | cd ... | pwd` turns it into an absolute folder path no
+  matter where the user runs the script from. This is why nothing later in
+  the script hardcodes a path — everything is built from `SCRIPT_DIR`
+  (a rubric requirement: "no hardcoded paths").
+- `REPORT` bakes in a timestamp (`date +%F_%H%M%S` → e.g.
+  `2026-07-05_143210`) so every run gets its own log file instead of
+  overwriting the last one.
+- `ARP_DB` is a plain text file used as a tiny "known good" table of
+  `IP MAC` pairs — more on this in Module 1.
+- `mkdir -p` creates the logs folder only if it doesn't already exist;
+  `touch` creates an empty ARP database file the first time the script
+  runs, so later `grep`/`cat` calls against it never fail with "no such
+  file."
 
 ---
 
-## Logging Helpers (lines 29–32)
+## Logging Helpers
 
 ```bash
-30  log_info()  { echo "[INFO]  $(date '+%T') $*" | tee -a "$REPORT"; }
-31  log_alert() { echo "[ALERT] $(date '+%T') $*" | tee -a "$REPORT" >&2; }
-32  log_error() { echo "[ERROR] $(date '+%T') $*" >&2; }
+log_info()  { echo "[INFO]  $(date '+%T') $*" | tee -a "$REPORT"; }
+log_alert() { echo "[ALERT] $(date '+%T') $*" | tee -a "$REPORT" >&2; }
+log_error() { echo "[ERROR] $(date '+%T') $*" >&2; }
 ```
-Three tiny wrapper functions instead of repeating `echo` everywhere:
-- `$*` — all arguments passed to the function, joined as one string
-  (so `log_info "a" "b"` prints `a b`).
-- `date '+%T'` — current time as `HH:MM:SS`, stamped on every line.
-- `tee -a "$REPORT"` — prints to the terminal **and** appends to the report
-  file simultaneously (`-a` = append, don't overwrite).
-- `log_alert` and `log_error` redirect to **stderr** (`>&2`) as required by
-  the assignment ("error messages to stderr so they don't corrupt piped
-  output"); `log_info` goes to stdout since it's routine status, not an error.
+Three tiny functions instead of repeating the same `echo` everywhere:
+- `$*` — every argument the function was called with, joined into one
+  string.
+- `tee -a "$REPORT"` — prints to the screen **and** appends it to the
+  report file at the same time (`-a` = append, don't overwrite).
+- `log_alert`/`log_error` redirect to **stderr** (`>&2`), which the
+  assignment requires for anything error/alert-worthy, so it can never get
+  silently swallowed if someone pipes the script's normal output elsewhere.
 
 ---
 
-## Dependency Checker (lines 34–46)
+## Dependency Checker
 
 ```bash
-36  check_deps() {
-37      local missing=()
-38      for cmd in "$@"; do
-39          command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
-40      done
-41      if (( ${#missing[@]} > 0 )); then
-42          log_error "Missing required tool(s): ${missing[*]}"
-43          log_error "Install with: sudo apt install tcpdump dnsutils iproute2"
-44          exit 1
-45      fi
-46  }
+check_deps() {
+    local missing=""
+    for cmd in "$@"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            missing="$missing $cmd"
+        fi
+    done
+    if [[ -n "$missing" ]]; then
+        log_error "Missing required tool(s):$missing"
+        log_error "Install with: sudo apt install tcpdump dnsutils iproute2"
+        exit 1
+    fi
+}
 ```
-- `"$@"` — every argument passed to `check_deps` (e.g.
-  `check_deps tcpdump dig ip`), each kept as a separate word.
-- `local missing=()` — an empty array, scoped to this function only (won't
-  leak into global namespace).
-- `command -v "$cmd"` — the POSIX-correct way to check if a command exists
-  on `$PATH` (better than `which`, which isn't guaranteed to exist).
-  Output is thrown away (`>/dev/null 2>&1`); only the exit code matters.
-- `|| missing+=("$cmd")` — if the command is **not** found (`command -v`
-  fails), append it to the `missing` array.
-- `${#missing[@]}` — the *number of elements* in the array. If anything is
-  missing, print a clear stderr message with install instructions and
-  `exit 1` (general error, per the assignment's exit-code convention).
+- `"$@"` — every argument passed in, e.g. `check_deps tcpdump dig ip`, kept
+  as separate words.
+- `local missing=""` — an ordinary empty **string**, not an array; each
+  missing tool just gets appended onto it separated by a space. This is
+  the simplification from the original version (which used a Bash array)
+  — a plain string is easier to reason about if you're not yet comfortable
+  with `arr+=(...)` / `${#arr[@]}` syntax.
+- `command -v "$cmd"` — the standard way to check whether a command exists
+  on `$PATH` (more portable than `which`). Its actual output is thrown away
+  (`>/dev/null 2>&1`); only the exit code matters.
+- `[[ -n "$missing" ]]` — `-n` tests "is this string non-empty." If
+  anything was missing, print a clear error with an install hint and
+  `exit 1`.
 
 ---
 
-## Root Check (lines 48–54)
+## Root Check
 
 ```bash
-49  require_root() {
-50      if [[ $EUID -ne 0 ]]; then
-51          log_error "This mode requires root (raw packet capture). Re-run with sudo."
-52          exit 1
-53      fi
-54  }
+require_root() {
+    if [[ $EUID -ne 0 ]]; then
+        log_error "This mode requires root (raw packet capture). Re-run with sudo."
+        exit 1
+    fi
+}
 ```
-`$EUID` is the *effective* user ID; root is always `0`. Any monitor that
-needs raw packet capture calls this first and bails out with a clear
-message instead of letting `tcpdump` fail with a cryptic permission error.
+`$EUID` is the *effective* user ID; root is always `0`. Every monitor that
+needs to run `tcpdump` calls this first, so the user gets a clear message
+instead of a cryptic "permission denied" from `tcpdump` itself.
 
 ---
 
-## Interface Detection / Validation (lines 56–73)
+## Interface Detection / Validation
 
 ```bash
-58  local iface
-59  iface="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+detect_iface() {
+    local iface
+    iface="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+    if [[ -z "$iface" ]]; then
+        log_error "Could not auto-detect a default network interface."
+        exit 1
+    fi
+    echo "$iface"
+}
 ```
-`ip route show default` prints the default route, e.g.:
+`ip route show default` prints something like:
 ```
 default via 192.168.56.1 dev eth0 proto dhcp metric 100
 ```
-`awk '/default/ {print $5; exit}'` — filters to lines containing "default"
-and prints the 5th whitespace-separated field (`eth0` here), then exits
-immediately after the first match (in case there are multiple default
-routes).
+`awk '/default/ {print $5; exit}'` — only look at lines containing
+"default," print the 5th space-separated field (`eth0`), then stop after
+the first match. `-z` checks for an empty string (auto-detection failed).
+The function "returns" its answer simply by printing it — the standard
+Bash pattern is that whoever calls this function captures that printed
+text: `iface="$(detect_iface)"`.
 
 ```bash
-60  if [[ -z "$iface" ]]; then
-61      log_error "Could not auto-detect a default network interface."
-62      exit 1
-63  fi
-64  echo "$iface"
+validate_iface() {
+    local iface="$1"
+    if ! ip link show "$iface" >/dev/null 2>&1; then
+        log_error "Interface '$iface' does not exist."
+        exit 1
+    fi
+}
 ```
-`-z` tests for an empty string. If auto-detection failed, error out rather
-than silently proceeding with a blank interface name. Otherwise, the
-function "returns" its result by printing it to stdout — this is the
-standard Bash pattern for functions that need to hand back a value:
-`iface="$(detect_iface)"` captures whatever this function echoes.
-
-```bash
-68  validate_iface() {
-69      local iface="$1"
-70      if ! ip link show "$iface" >/dev/null 2>&1; then
-71          log_error "Interface '$iface' does not exist."
-72          exit 1
-73      fi
-74  }
-```
-`$1` is the first argument passed in. `ip link show <iface>` succeeds only
-if that interface actually exists on the system; `!` negates it, so the
-block runs when the interface is invalid. This is the input-validation step
-protecting against a typo'd interface name later crashing `tcpdump` deep
-into the script.
+`ip link show <iface>` only succeeds if that interface really exists;
+`!` flips the condition so the error path runs when it's invalid. This
+protects against a typo'd interface name blowing up `tcpdump` later,
+deeper in the script, with a less helpful error.
 
 ---
 
-## Input Validation (lines 75–90)
+## Input Validation (uses `case`, not regex)
 
 ```bash
-76  validate_duration() {
-77      local d="$1"
-78      if ! [[ "$d" =~ ^[0-9]+$ ]] || (( d < 5 )); then
-79          log_error "Duration must be a whole number of seconds, >= 5. Got: '$d'"
-80          exit 1
-81      fi
-82  }
+validate_duration() {
+    local d="$1"
+    case "$d" in
+        ''|*[!0-9]*)
+            log_error "Duration must be a whole number of seconds. Got: '$d'"
+            exit 1
+            ;;
+    esac
+    if [[ "$d" -lt 5 ]]; then
+        log_error "Duration must be at least 5 seconds. Got: '$d'"
+        exit 1
+    fi
+}
 ```
-`=~` is Bash's regex-match operator. `^[0-9]+$` means "the *entire* string
-is one or more digits" (anchored start/end so `"30abc"` is rejected, not
-just the leading `"30"` accepted). `(( d < 5 ))` is arithmetic comparison —
-rejects nonsensically short capture windows. Either condition failing
-triggers the error.
+This uses `case`/glob patterns instead of a regex:
+- `''` — matches if the string is completely empty.
+- `*[!0-9]*` — matches if the string contains *any* character that is
+  **not** a digit (`!` inside `[...]` means "not"). If either pattern
+  matches, it's not a plain whole number, so error out.
+- Once we know it's all digits, a normal numeric comparison
+  (`[[ "$d" -lt 5 ]]`) checks it's not unreasonably short.
 
 ```bash
-84  validate_domain() {
-85      local d="$1"
-86      if ! [[ "$d" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]]; then
-87          log_error "'$d' does not look like a valid domain name."
-88          exit 1
-89      fi
-90  }
+validate_domain() {
+    local d="$1"
+    case "$d" in
+        *.*[a-zA-Z]*)
+            : # contains a dot and at least one letter -- good enough
+            ;;
+        *)
+            log_error "'$d' does not look like a valid domain name."
+            exit 1
+            ;;
+    esac
+}
 ```
-A standard domain-name pattern: one or more `label.` groups (each label
-starts/ends with alphanumeric, up to 63 chars total, hyphens allowed in the
-middle), followed by a final TLD of at least 2 letters. Rejects garbage
-input before it's ever handed to `dig`.
+Same idea: `*.*[a-zA-Z]*` matches any string that has a dot somewhere
+*and* at least one letter somewhere — a loose but simple sanity check
+before handing the value to `dig`. The `:` is Bash's "do nothing" no-op
+command, used here because the matching `case` branch has nothing to do
+except *not* error out.
 
 ---
 
-## Module 1: ARP Spoof Monitor (lines 92–137)
+## Module 1: ARP Spoof Monitor
 
 ```mermaid
 flowchart TD
-    A["tcpdump -l -n -i iface arp<br/>(bounded by timeout)"] --> B["Read one line"]
-    B --> C{"Line matches<br/>'Reply IP is-at MAC'?"}
-    C -- No --> B
-    C -- Yes --> D{"IP already in<br/>arp_bindings.db?"}
-    D -- No --> E["Record IP -> MAC<br/>log_info New binding learned"]
+    A["Step 1: timeout duration tcpdump -i iface arp<br/>-> saved to tmp_capture"] --> B["Step 2: grep 'Reply' lines,<br/>awk pulls out IP and MAC<br/>-> tmp_pairs (one 'IP MAC' per line)"]
+    B --> C["Read tmp_pairs line by line"]
+    C --> D{"IP already in<br/>arp_bindings.db?"}
+    D -- No --> E["Record IP -> MAC in db<br/>log_info New binding learned"]
     D -- "Yes, same MAC" --> F["No action"]
-    D -- "Yes, different MAC" --> G["log_alert ARP SPOOF SUSPECTED<br/>update db with new MAC"]
-    E --> H["Track MAC in seen_macs_per_ip[IP]"]
+    D -- "Yes, different MAC" --> G["log_alert ARP SPOOF SUSPECTED<br/>update db with the new MAC"]
+    E --> H{More lines?}
     F --> H
     G --> H
-    H --> B
-    B -- "timeout expires" --> I["For each IP: count distinct MACs<br/>seen during this run"]
-    I --> J{"More than 1<br/>distinct MAC?"}
+    H -- Yes --> C
+    H -- No --> I["sort -u tmp_pairs -> tmp_unique<br/>count distinct MACs per IP"]
+    I --> J{"Any IP with<br/>>1 distinct MAC?"}
     J -- Yes --> K["log_alert MAC FLAPPING"]
     J -- No --> L["No action"]
-    K --> M["Print summary: new bindings, flap alerts"]
+    K --> M["Print summary, clean up temp files"]
     L --> M
 ```
 
 ```bash
-96  arp_monitor() {
-97      local iface="$1" duration="$2"
-98      require_root
-99      check_deps tcpdump awk grep timeout
+arp_monitor() {
+    local iface="$1" duration="$2"
+    require_root
+    check_deps tcpdump awk grep sort timeout
 ```
-Takes interface and duration as positional args, then guards: must be
-root, and all tools this function uses must exist.
+Takes the interface and duration as arguments, then guards: must be root,
+and every tool this function calls must actually exist.
 
 ```bash
-101 log_info "ARP monitor started on '$iface' for ${duration}s (baseline: $(wc -l < "$ARP_DB") known bindings)"
+    log_info "ARP monitor started on '$iface' for ${duration}s (baseline: $(wc -l < "$ARP_DB") known bindings)"
+
+    local tmp_capture tmp_pairs tmp_unique
+    tmp_capture="$(mktemp)"
+    tmp_pairs="$(mktemp)"
+    tmp_unique="$(mktemp)"
 ```
 `wc -l < "$ARP_DB"` counts lines in the persisted binding file — tells the
 user how many IP→MAC pairs are already "known good" from previous runs.
+`mktemp` safely creates a uniquely-named, empty temp file (no risk of
+colliding with another file or another run of the script).
 
 ```bash
-103 declare -A seen_macs_per_ip
-104 local flap_count=0 new_binding_count=0
+    timeout "$duration" tcpdump -l -n -i "$iface" arp > "$tmp_capture" 2>/dev/null
 ```
-`declare -A` creates an **associative array** (a hash map: string keys →
-string values) — used here to record, per IP, every MAC that claimed it
-*during this run* (for flap detection). Declaring it inside a function
-without `-g` makes it function-local automatically. Two counters track
-totals for the summary line at the end.
-
-```bash
-106 while IFS= read -r line; do
-```
-Reads `tcpdump`'s output one line at a time.
-- `IFS=` (empty) prevents leading/trailing whitespace from being stripped.
-- `-r` prevents backslashes from being interpreted as escape characters —
-  both are the standard "read a line literally" idiom in Bash.
-
-```bash
-108 if [[ "$line" =~ Reply\ ([0-9]{1,3}(\.[0-9]{1,3}){3})\ is-at\ ([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}) ]]; then
-```
-Matches tcpdump's ARP-reply line format, e.g.:
-```
-Reply 192.168.56.10 is-at 08:00:27:aa:bb:cc, length 46
-```
-Spaces in the pattern are escaped (`\ `) because inside `[[ ... =~ ... ]]`
-an *unescaped, unquoted* space would otherwise be treated as a token
-separator by the shell parser, not as a literal space in the regex.
-- Group 1 `([0-9]{1,3}(\.[0-9]{1,3}){3})` — an IPv4 address (1–3 digits,
-  dot, repeated 3 more times).
-- Group 3 `([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5})` — a MAC address (6 hex
-  byte-pairs separated by colons). Group 2 and 4 are the inner repeated
-  sub-groups Bash's ERE engine creates automatically; they're not used
-  directly, which is why the code reads `BASH_REMATCH[1]` and `[3]`
-  (skipping the nested groups 2 and 4).
-
-```bash
-109 local ip="${BASH_REMATCH[1]}" mac="${BASH_REMATCH[3]}"
-```
-`BASH_REMATCH` is a special array Bash populates after a successful `=~`
-match: index 0 is the whole match, 1..n are the capture groups in order.
-
-```bash
-110 local known
-111 known="$(grep -m1 "^${ip} " "$ARP_DB" 2>/dev/null | awk '{print $2}' || true)"
-```
-Looks up whether this IP already has a recorded binding.
-- `grep -m1 "^${ip} " "$ARP_DB"` — find the first (`-m1`) line starting
-  with this exact IP followed by a space (anchored with `^` so `192.168.1.1`
-  doesn't accidentally match a line for `192.168.1.10`).
-- `| awk '{print $2}'` — of that line (`"<ip> <mac>"`), print the second
-  field (the MAC).
-- `|| true` — if `grep` finds nothing (exit code 1, which under `set -e`
-  would normally kill the script), swallow that failure so an empty
-  `$known` just means "no prior binding," not a crash.
-
-```bash
-113 if [[ -z "$known" ]]; then
-114     echo "$ip $mac" >> "$ARP_DB"
-115     new_binding_count=$((new_binding_count + 1))
-116     log_info "New binding learned: $ip -> $mac"
-117 elif [[ "$known" != "$mac" ]]; then
-118     flap_count=$((flap_count + 1))
-119     log_alert "ARP SPOOF SUSPECTED: $ip was $known, now claimed by $mac"
-120     sed -i "s/^${ip} .*/${ip} ${mac}/" "$ARP_DB"
-121 fi
-```
-The core detection logic:
-- **No prior binding** → this is the first time we've seen this IP; record
-  it as the new baseline.
-- **Binding exists but the MAC differs** → the IP is now being claimed by a
-  *different* MAC than before. That's the textbook ARP-cache-poisoning
-  signature (an attacker sending forged replies claiming to *be* the
-  gateway or another host) → raise an `ALERT`, and update the database
-  (`sed -i` replaces that line in place) so we track the *new* current
-  claimant going forward instead of alerting on every single subsequent
-  packet.
-
-```bash
-124 seen_macs_per_ip["$ip"]="${seen_macs_per_ip[$ip]:-}${mac} "
-```
-Appends this MAC (space-separated) onto whatever string is already stored
-for this IP in the associative array. `${seen_macs_per_ip[$ip]:-}` means
-"use the existing value, or empty string if unset" — this avoids an
-"unset variable" error under `set -u` the first time an IP is seen.
-
-```bash
-126 done < <(timeout "$duration" tcpdump -l -n -i "$iface" arp 2>/dev/null)
-```
-This is the actual packet source for the `while` loop:
+This is **Step 1 (Capture)**:
 - `tcpdump -l -n -i "$iface" arp` — capture only ARP packets on the given
-  interface. `-l` line-buffers output (so lines appear immediately instead
-  of being block-buffered, which matters since we're reading it live).
-  `-n` disables DNS/name resolution of addresses (faster, and avoids
-  triggering *more* DNS traffic while we're trying to monitor the network).
-- `timeout "$duration" ...` — kills `tcpdump` automatically after N
-  seconds, which is what makes the monitor stop on its own instead of
-  running forever (required: "no user intervention" once started).
-- `2>/dev/null` — suppresses tcpdump's own startup/summary messages on
-  stderr so they don't pollute the parsed line stream.
-- `< <(...)` — **process substitution**: runs the command in a subshell
-  and feeds its output as if it were a file being read by `while`. This
-  (rather than piping `tcpdump | while read`) is deliberately used so that
-  variables modified *inside* the loop (like `flap_count`,
-  `seen_macs_per_ip`) are still visible *after* the loop ends — piping into
-  a `while` would run the loop in a subshell, silently discarding those
-  updates.
+  interface. `-l` flushes output line-by-line instead of waiting for a
+  large buffer to fill; `-n` turns off DNS lookups of addresses (faster,
+  and avoids generating *more* DNS traffic while we're trying to observe
+  the network).
+- `timeout "$duration" ...` — automatically kills `tcpdump` after N
+  seconds. This is what makes the monitor stop on its own instead of
+  running forever — required so the script needs no user intervention
+  once started.
+- `> "$tmp_capture" 2>/dev/null` — save all the captured lines to our temp
+  file; throw away tcpdump's own startup/summary messages.
 
 ```bash
-128 for ip in "${!seen_macs_per_ip[@]}"; do
-129     local unique_count
-130     unique_count=$(echo "${seen_macs_per_ip[$ip]}" | tr ' ' '\n' | sort -u | grep -c .)
-131     if (( unique_count > 1 )); then
-132         log_alert "MAC FLAPPING for $ip: ${unique_count} different MACs seen in ${duration}s"
-133     fi
-134 done
+    grep "Reply" "$tmp_capture" \
+        | awk '{gsub(",", "", $6); print $4, $6}' > "$tmp_pairs"
 ```
-After the capture window ends, post-process the per-IP MAC history:
-- `"${!seen_macs_per_ip[@]}"` — the `!` prefix on an array expansion gives
-  its **keys** (the IPs), not values.
-- `tr ' ' '\n'` turns the space-separated MAC list into one-per-line.
-- `sort -u` de-duplicates.
-- `grep -c .` counts non-empty lines (i.e., distinct MACs).
-- If more than one distinct MAC claimed the same IP within this single
-  window, that's "flapping" — a stronger real-time signal than the
-  baseline-diff check above, since it catches the attack even on the very
-  first run (no prior `$ARP_DB` entry needed).
+This is **Step 2, part 1 (Extract)**. A captured ARP reply line looks
+like:
+```
+14:22:10.123456 ARP, Reply 192.168.56.10 is-at 08:00:27:aa:bb:cc, length 46
+```
+Splitting on spaces, that line's fields are:
+`$1`=time `$2`="ARP," `$3`="Reply" `$4`=IP `$5`="is-at" `$6`="MAC,"
+`$7`="length" `$8`=46
+
+- `grep "Reply"` keeps only lines that are actual replies (as opposed to
+  ARP *requests*, which we don't need for this check).
+- `awk '{gsub(",", "", $6); print $4, $6}'` — `gsub(",", "", $6)` removes
+  the trailing comma stuck to the MAC address in field 6, then prints
+  field 4 (the IP) and the cleaned-up field 6 (the MAC), giving a simple
+  `"IP MAC"` line in `$tmp_pairs` for every reply seen.
 
 ```bash
-136 log_info "ARP monitor finished. New bindings: $new_binding_count, Flap alerts: $flap_count"
+    local new_binding_count=0
+    local flap_alert_count=0
+
+    while read -r ip mac; do
+        [[ -z "$ip" ]] && continue
+        local known
+        known="$(grep "^${ip} " "$ARP_DB" | awk '{print $2}')"
 ```
-Summary line so the user doesn't have to scroll back through the whole log.
+`while read -r ip mac; do ... done < "$tmp_pairs"` reads the extracted
+pairs file one line at a time, splitting each line on whitespace straight
+into the two variables `ip` and `mac` (this is a very common, beginner-safe
+way to process a "column-based" text file in Bash — no regex needed).
+`grep "^${ip} " "$ARP_DB"` looks for a line in our database that starts
+with this exact IP followed by a space (the `^` anchors it to the start of
+the line, so `192.168.1.1` won't accidentally match `192.168.1.10`); piping
+into `awk '{print $2}'` pulls out just the MAC part of that line, if found.
+
+```bash
+        if [[ -z "$known" ]]; then
+            echo "$ip $mac" >> "$ARP_DB"
+            new_binding_count=$((new_binding_count + 1))
+            log_info "New binding learned: $ip -> $mac"
+        elif [[ "$known" != "$mac" ]]; then
+            flap_alert_count=$((flap_alert_count + 1))
+            log_alert "ARP SPOOF SUSPECTED: $ip was $known, now claimed by $mac"
+            sed -i "s/^${ip} .*/${ip} ${mac}/" "$ARP_DB"
+        fi
+    done < "$tmp_pairs"
+```
+The actual detection logic:
+- **No prior binding found** → this is the first time we've seen this IP;
+  record it as the new baseline.
+- **A binding exists, but the MAC is different** → this exact IP is now
+  being claimed by a *different* MAC than before. That's the textbook
+  ARP-cache-poisoning signature (an attacker sending forged replies
+  claiming to *be* the gateway or another host) → `ALERT`, then update the
+  database (`sed -i` rewrites that one line) so we track the new current
+  claimant instead of re-alerting on every single following packet.
+
+```bash
+    sort -u "$tmp_pairs" > "$tmp_unique"
+    awk '{print $1}' "$tmp_unique" | sort | uniq -c | while read -r count ip; do
+        if [[ "$count" -gt 1 ]]; then
+            log_alert "MAC FLAPPING for $ip: $count different MACs seen in ${duration}s"
+        fi
+    done
+```
+This is **Step 2, part 2 (Flapping check)** — a second pass over the same
+capture, done after the main loop, to catch a stronger real-time signal:
+- `sort -u "$tmp_pairs"` — de-duplicates identical "IP MAC" lines (so if
+  the same legitimate pair was seen 50 times, it only counts once).
+- `awk '{print $1}'` — from those unique pairs, print just the IP column.
+- `sort | uniq -c` — a classic Bash combo: sorting first groups identical
+  values next to each other, then `uniq -c` collapses each run of
+  duplicates into one line prefixed with a count. So if `192.168.56.1`
+  appears twice here (because it had two *different* MACs during this
+  run), `uniq -c` outputs `2 192.168.56.1`.
+- The `while read -r count ip` loop checks: if any IP's count is greater
+  than 1, more than one MAC claimed that IP *within this single capture
+  window* — flag it, even if this is the very first run and there was no
+  prior baseline to compare against.
+
+```bash
+    rm -f "$tmp_capture" "$tmp_pairs" "$tmp_unique"
+    log_info "ARP monitor finished. New bindings: $new_binding_count, Flap alerts: $flap_alert_count"
+}
+```
+Delete the temp files (they're no longer needed) and print a one-line
+summary so the user doesn't have to scroll back through the whole log.
 
 ---
 
-## Module 2: Rogue DHCP Server Monitor (lines 139–173)
+## Module 2: Rogue DHCP Server Monitor
 
 ```mermaid
 flowchart TD
-    A["tcpdump -l -n -i iface<br/>udp and (port 67 or port 68)<br/>(bounded by timeout)"] --> B["Read one line"]
-    B --> C{"Line matches<br/>'<IP>.67 > ... BOOTP/DHCP, Reply'?"}
-    C -- No --> B
-    C -- Yes --> D["Append server IP<br/>to tmp_servers file"]
-    D --> B
-    B -- "timeout expires" --> E["sort -u tmp_servers<br/>-> distinct server IP count"]
-    E --> F{count}
-    F -- "0" --> G["log_info No DHCP traffic observed"]
-    F -- "1" --> H["log_info Single DHCP server (normal)"]
-    F -- ">1" --> I["log_alert ROGUE DHCP SUSPECTED<br/>list every distinct server IP"]
+    A["Step 1: timeout duration tcpdump<br/>udp and (port 67 or port 68)<br/>-> tmp_capture"] --> B["Step 2: grep server-reply lines,<br/>awk strips '.67' -> tmp_servers<br/>(one server IP per line seen)"]
+    B --> C["sort -u tmp_servers -> distinct server IP count"]
+    C --> D{count}
+    D -- "0" --> E["log_info No DHCP traffic observed"]
+    D -- "1" --> F["log_info Single DHCP server (normal)"]
+    D -- ">1" --> G["log_alert ROGUE DHCP SUSPECTED<br/>list every distinct server IP"]
 ```
 
 ```bash
-149 local tmp_servers
-150 tmp_servers="$(mktemp)"
-151 trap 'rm -f "$tmp_servers"' RETURN
+dhcp_monitor() {
+    local iface="$1" duration="$2"
+    require_root
+    check_deps tcpdump awk grep sort timeout
+
+    log_info "DHCP monitor started on '$iface' for ${duration}s"
+
+    local tmp_capture tmp_servers
+    tmp_capture="$(mktemp)"
+    tmp_servers="$(mktemp)"
+
+    timeout "$duration" tcpdump -l -n -i "$iface" udp and \(port 67 or port 68\) \
+        > "$tmp_capture" 2>/dev/null
 ```
-`mktemp` creates a uniquely-named temporary file safely (no collision risk,
-unlike hand-rolling a filename). `trap ... RETURN` registers a cleanup
-command that runs automatically when this function returns — regardless of
-*how* it returns (normal completion or early `exit`/error) — guaranteeing
-the temp file is deleted and doesn't accumulate across runs.
+Same capture pattern as Module 1, but the filter is
+`udp and (port 67 or port 68)` — DHCP's client/server ports. The
+parentheses are escaped (`\(` `\)`) so Bash doesn't try to treat them as
+its own shell-grouping syntax; they get passed through literally to
+`tcpdump`, which understands them as a filter-expression grouping.
 
 ```bash
-155 if [[ "$line" =~ IP\ ([0-9]{1,3}(\.[0-9]{1,3}){3})\.67\ \>.*BOOTP/DHCP,\ Reply ]]; then
-156     echo "${BASH_REMATCH[1]}" >> "$tmp_servers"
-157 fi
+    grep -E "\.67 > .*BOOTP/DHCP, Reply" "$tmp_capture" \
+        | awk '{sub(/\.67$/, "", $2); print $2}' > "$tmp_servers"
 ```
-Matches lines like:
+A DHCP server reply line looks like:
 ```
 IP 192.168.56.1.67 > 192.168.56.255.68: BOOTP/DHCP, Reply, length 300
 ```
-i.e. a UDP packet whose **source port is 67** (the DHCP server port) that
-is a `BOOTP/DHCP Reply`. Group 1 captures the sending IP (the DHCP
-server's address); every time such a packet is seen, that server IP is
-appended to the temp file — one server IP could appear many times if it
-answers multiple clients, which is why de-duplication happens later.
+- `grep -E "\.67 > .*BOOTP/DHCP, Reply"` — `-E` turns on "extended" grep
+  patterns; this keeps only lines where a `.67` (DHCP server) port is
+  sending to some destination, and the packet is a `BOOTP/DHCP, Reply`.
+  (Requests from clients use port 68 as their source and would be
+  filtered out here — we only want to know who's acting as a *server*.)
+- `awk '{sub(/\.67$/, "", $2); print $2}'` — field 2 of that line is
+  `"192.168.56.1.67"` (the server's IP with its port number stuck on the
+  end). `sub(/\.67$/, "", $2)` finds the literal text `.67` at the *end*
+  (`$` anchors it) of field 2 and removes it, leaving just the IP, which
+  is then printed — one server IP per matching line, into `$tmp_servers`.
 
 ```bash
-158 done < <(timeout "$duration" tcpdump -l -n -i "$iface" udp and \(port 67 or port 68\) 2>/dev/null)
-```
-Same pattern as the ARP monitor, but the capture filter is
-`udp and (port 67 or port 68)` — DHCP's client/server ports. The
-parentheses are escaped (`\(` `\)`) so Bash doesn't try to interpret them
-as shell grouping syntax; they're passed through literally to tcpdump's own
-filter-expression parser, which understands them as logical grouping.
+    local unique_servers count
+    unique_servers="$(sort -u "$tmp_servers")"
+    count=$(echo "$unique_servers" | grep -c .)
 
-```bash
-160 local unique_servers
-161 unique_servers="$(sort -u "$tmp_servers" 2>/dev/null || true)"
-162 local count
-163 count=$(echo "$unique_servers" | grep -c . || true)
-```
-`sort -u` collapses the (possibly many, possibly duplicated) recorded
-server IPs down to the distinct set. `grep -c .` counts how many
-distinct server IPs there are (each non-empty line = one server).
+    if [[ "$count" -eq 0 ]]; then
+        log_info "No DHCP server traffic observed in this window."
+    elif [[ "$count" -eq 1 ]]; then
+        log_info "Single DHCP server observed: $unique_servers (normal)"
+    else
+        log_alert "ROGUE DHCP SUSPECTED: ${count} distinct DHCP servers responded:"
+        echo "$unique_servers" | while read -r s; do log_alert "   - $s"; done
+    fi
 
-```bash
-165 if (( count == 0 )); then
-166     log_info "No DHCP server traffic observed in this window."
-167 elif (( count == 1 )); then
-168     log_info "Single DHCP server observed: $unique_servers (normal)"
-169 else
-170     log_alert "ROGUE DHCP SUSPECTED: ${count} distinct DHCP servers responded:"
-171     while IFS= read -r s; do log_alert "   - $s"; done <<< "$unique_servers"
-172 fi
+    rm -f "$tmp_capture" "$tmp_servers"
+}
 ```
-The actual decision: zero servers seen is just "nothing happened" (not
-suspicious, just uninformative); exactly one is the healthy/expected case;
-**more than one distinct server answering on the same segment is the
-rogue-DHCP signature** — a real DHCP network has exactly one authoritative
-server, so a second one responding means either misconfiguration or an
-active attacker running a fake DHCP server to hand out a malicious gateway/
-DNS server. `<<< "$unique_servers"` ("here-string") feeds that variable's
-content into the loop as if it were a file, printing each offending server
-IP on its own alert line.
+`sort -u` collapses the (possibly repeated) recorded server IPs down to
+the distinct set; `grep -c .` counts how many non-empty lines that is —
+i.e., how many *different* DHCP servers answered. The decision itself is
+straightforward: a healthy network has exactly one authoritative DHCP
+server, so **zero is just quiet**, **one is normal**, and **more than one
+answering on the same segment is the rogue-DHCP signature** — either a
+misconfiguration or an attacker running a fake server to hand out a
+malicious gateway/DNS address. The final loop just prints each offending
+server IP on its own alert line.
 
 ---
 
-## Module 3: DNS Spoof Monitor (lines 175–233)
+## Module 3: DNS Spoof Monitor
 
 ```mermaid
 flowchart TD
-    subgraph Passive["dns_monitor() — passive sniffing"]
-        A["tcpdump -l -n -i iface<br/>udp port 53<br/>(bounded by timeout)"] --> B["Read one line"]
-        B --> C{"Line matches DNS<br/>response format?"}
-        C -- No --> B
-        C -- Yes --> D["Extract server, txn id,<br/>domain, answer IP"]
-        D --> E{"txn id seen<br/>before?"}
-        E -- No --> F["Record txn_answer[id] = server:answer"]
-        E -- "Yes, same server:answer" --> G["No action (duplicate/retransmit)"]
-        E -- "Yes, different server:answer" --> H["log_alert DNS SPOOF SUSPECTED<br/>show first vs second answer"]
-        F --> B
-        G --> B
-        H --> B
+    subgraph Passive["dns_monitor() -- passive"]
+        A["Step 1: timeout duration tcpdump<br/>udp port 53 -> tmp_capture"] --> B["Step 2: grep DNS response + A-record lines,<br/>awk extracts txn-id, server, answer, domain<br/>-> tmp_fields"]
+        B --> C["awk builds 'txn server:answer' pairs,<br/>sort -u -> tmp_pairs"]
+        C --> D["cut+sort+uniq -c: count how many<br/>distinct server:answer combos<br/>each txn-id has"]
+        D --> E{"Any txn-id with<br/>>1 combo?"}
+        E -- Yes --> F["log_alert DNS SPOOF SUSPECTED<br/>show every combo seen for that txn-id"]
+        E -- No --> G["No action"]
     end
 
-    subgraph Active["dns_crosscheck(domain) — active lookup"]
+    subgraph Active["dns_crosscheck(domain) -- active"]
         X["dig domain via system resolver"] --> Z{"Both<br/>resolved?"}
         Y["dig domain via TRUSTED_DNS (1.1.1.1)"] --> Z
         Z -- No --> ZE["log_error could not resolve"]
@@ -535,198 +513,246 @@ flowchart TD
 ```
 
 ```bash
-187 declare -A txn_answer
+dns_monitor() {
+    local iface="$1" duration="$2"
+    require_root
+    check_deps tcpdump awk grep sort cut timeout
+
+    log_info "DNS monitor started on '$iface' for ${duration}s (passive mode)"
+
+    local tmp_capture tmp_fields tmp_pairs tmp_conflicts
+    tmp_capture="$(mktemp)"
+    tmp_fields="$(mktemp)"
+    tmp_pairs="$(mktemp)"
+    tmp_conflicts="$(mktemp)"
+
+    timeout "$duration" tcpdump -l -n -i "$iface" udp port 53 > "$tmp_capture" 2>/dev/null
 ```
-Another associative array: maps a DNS **transaction ID** to the
-`server_ip:answer_ip` that first answered it.
+Same capture pattern again, this time for all UDP port 53 (DNS) traffic —
+both queries and responses.
 
 ```bash
-191 if [[ "$line" =~ IP\ ([0-9.]+)\.53\ \>\ [0-9.]+\.[0-9]+:\ ([0-9]+)\ [^[:space:]]+\ ([^[:space:]]+)\ A\ ([0-9.]+) ]]; then
+    grep -E "\.53 > " "$tmp_capture" | grep " A " \
+        | awk '{sub(/\.53$/, "", $3); print $6, $3, $10, $8}' > "$tmp_fields"
 ```
-Matches a DNS response line, e.g.:
+A DNS response line looks like:
 ```
 IP 192.168.56.1.53 > 192.168.56.10.54321: 51234 1/0/0 example.com. A 93.184.216.34 (60)
 ```
-- Group 1: the responding server's IP (source port `.53` = DNS).
-- Group 2: the DNS transaction ID (`51234`) — the number the client uses
-  to match a response to its original query.
-- `[^[:space:]]+` (uncaptured): skips over the answer-count field
-  (`1/0/0`).
-- Group 3: the queried domain name.
-- Group 4: the resolved IP address (the `A` record answer).
+Splitting on spaces:
+`$1`="IP" `$2`=timestamp-ish/IP-part... actually here `$1`="IP"
+`$2`="192.168.56.1.53" `$3`... — to keep this simple: the two `grep`
+filters first narrow it down to actual DNS *responses* (`.53 >` means the
+packet's *source* port is 53, i.e. a server answering) that contain an
+`A` record answer. Then `awk` pulls out four specific fields by position:
+- `$3` — the responding server's address+port (`sub` strips the trailing
+  `.53` off, leaving just the server IP).
+- `$6` — the DNS transaction ID (e.g. `51234`) — the number a DNS client
+  uses to match a response back to its original question.
+- `$10` — the resolved IP address (the actual answer).
+- `$8` — the domain name that was queried.
+
+The result, one line per DNS response, is
+`"<txn-id> <server-ip> <answer-ip> <domain>"` saved into `$tmp_fields`.
 
 ```bash
-192 local server="${BASH_REMATCH[1]}" txn="${BASH_REMATCH[2]}"
-193 local domain="${BASH_REMATCH[3]}" answer="${BASH_REMATCH[4]}"
-194 local key="${server}:${answer}"
-196 if [[ -z "${txn_answer[$txn]:-}" ]]; then
-197     txn_answer["$txn"]="$key"
-198 elif [[ "${txn_answer[$txn]}" != "$key" ]]; then
-199     log_alert "DNS SPOOF SUSPECTED: conflicting answers for txn-id $txn ($domain)"
-200     log_alert "   first:  ${txn_answer[$txn]}"
-201     log_alert "   second: $key"
-202 fi
+    awk '{print $1, $2":"$3}' "$tmp_fields" | sort -u > "$tmp_pairs"
 ```
-First response for a given transaction ID becomes the recorded baseline.
-If a **second** response arrives claiming the *same* transaction ID but
-with a different server or a different resolved IP, that's the DNS-spoofing
-race-condition signature: a legitimate DNS server and an attacker's forged
-response are both racing to answer the same query, and the client will
-accept whichever arrives first — this is exactly how tools like `dnsspoof`
-work.
+Reduces each line down to just `"<txn-id> <server-ip>:<answer-ip>"`, then
+`sort -u` removes exact duplicates. What's left is: for every transaction
+ID, every *distinct* (server, answer) combination that responded to it.
 
 ```bash
-209 dns_crosscheck() {
-210     local domain="$1"
-211     check_deps dig
-212     validate_domain "$domain"
-217     local_answer="$(dig +short +time=3 +tries=1 "$domain" A | sort -u | tr '\n' ',' || true)"
-218     trusted_answer="$(dig +short +time=3 +tries=1 "@${TRUSTED_DNS}" "$domain" A | sort -u | tr '\n' ',' || true)"
+    cut -d' ' -f1 "$tmp_pairs" | sort | uniq -c \
+        | awk '$1 > 1 {print $2}' > "$tmp_conflicts"
 ```
-A completely different (active, not sniffing) technique: actually resolve
-the domain twice — once via whatever resolver the system is currently
-configured to use (which is exactly what could be poisoned/hijacked), and
-once explicitly against `1.1.1.1` (Cloudflare, assumed trustworthy).
-`+short` gives just the IPs; `+time=3 +tries=1` caps how long a hung/dead
-resolver can block the script; `sort -u | tr '\n' ','` normalizes multiple
-answers into one comparable comma-separated string regardless of order.
+The same "sort, then count duplicates" trick as the ARP flapping check:
+- `cut -d' ' -f1` — keep only the first field (the transaction ID) from
+  each line.
+- `sort | uniq -c` — count how many times each transaction ID appears.
+- `awk '$1 > 1 {print $2}'` — if a transaction ID's count is more than 1,
+  that means **more than one distinct (server, answer) combination**
+  responded to the exact same query — i.e., two different DNS servers (or
+  one real, one forged) both answered, and they disagreed. Print just that
+  transaction ID into `$tmp_conflicts`. This is the DNS-spoofing
+  race-condition signature: a legitimate answer and an attacker's forged
+  answer both racing to reach the victim first (how tools like `dnsspoof`
+  work).
 
 ```bash
-220 if [[ -z "$local_answer" || -z "$trusted_answer" ]]; then
-221     log_error "Could not resolve '$domain' via one or both resolvers."
-222     return 1
-223 fi
-228 if [[ "$local_answer" != "$trusted_answer" ]]; then
-229     log_alert "DNS MISMATCH for '$domain': system resolver disagrees with trusted resolver."
-230 else
-231     log_info "No mismatch. '$domain' resolves consistently."
-232 fi
+    while read -r txn; do
+        local domain
+        domain="$(awk -v t="$txn" '$1 == t {print $4; exit}' "$tmp_fields")"
+        log_alert "DNS SPOOF SUSPECTED: conflicting answers for txn-id $txn ($domain)"
+        grep "^${txn} " "$tmp_pairs" | while read -r _ answer; do
+            log_alert "   seen: $answer"
+        done
+    done < "$tmp_conflicts"
+
+    rm -f "$tmp_capture" "$tmp_fields" "$tmp_pairs" "$tmp_conflicts"
+    log_info "DNS passive monitor finished."
+}
 ```
-If either lookup failed outright, report the error and bail (`return 1`,
-not `exit`, since this is a menu option — a bad lookup shouldn't kill the
-whole program). Otherwise, a straight string comparison: if your system's
-answer disagrees with the trusted resolver's answer, that's a red flag for
-either DNS cache poisoning or a hijacked/malicious local resolver.
+For each conflicting transaction ID: look back into `$tmp_fields` for the
+domain name that was queried (`awk -v t="$txn" '$1 == t {print $4; exit}'`
+— `-v t="$txn"` passes the Bash variable into awk as `t`, then it finds the
+first matching row and prints the domain field), then print an alert
+listing every distinct `server:answer` combination that was seen for that
+transaction ID, using `grep "^${txn} " "$tmp_pairs"` to find them and a
+`while read -r _ answer` loop to print just the combo part (the `_` is a
+throwaway variable name for the transaction-id column we don't need again
+here).
+
+```bash
+dns_crosscheck() {
+    local domain="$1"
+    check_deps dig
+    validate_domain "$domain"
+
+    log_info "Cross-checking '$domain' against system resolver vs. trusted resolver ($TRUSTED_DNS)"
+
+    local local_answer trusted_answer
+    local_answer="$(dig +short +time=3 +tries=1 "$domain" A | sort -u | tr '\n' ',')"
+    trusted_answer="$(dig +short +time=3 +tries=1 "@${TRUSTED_DNS}" "$domain" A | sort -u | tr '\n' ',')"
+```
+A completely different (active, not sniffing) technique: resolve the
+domain twice — once via whatever resolver the system is currently
+configured to use (which could be poisoned/hijacked), and once explicitly
+against `1.1.1.1` (Cloudflare, assumed trustworthy). `+short` gives just
+the IP addresses; `+time=3 +tries=1` caps how long a hung/dead resolver
+can block the script; `sort -u | tr '\n' ','` turns possibly-multiple
+answers into one comparable, order-independent string.
+
+```bash
+    if [[ -z "$local_answer" || -z "$trusted_answer" ]]; then
+        log_error "Could not resolve '$domain' via one or both resolvers."
+        return 1
+    fi
+
+    log_info "System resolver  -> $local_answer"
+    log_info "Trusted resolver -> $trusted_answer"
+
+    if [[ "$local_answer" != "$trusted_answer" ]]; then
+        log_alert "DNS MISMATCH for '$domain': system resolver disagrees with trusted resolver."
+    else
+        log_info "No mismatch. '$domain' resolves consistently."
+    fi
+}
+```
+If either lookup came back empty, report the error and `return 1` (not
+`exit` — this is a menu option, so a bad lookup shouldn't kill the whole
+program, just this one action). Otherwise, a plain string comparison: if
+your system's answer disagrees with the trusted resolver's answer, that's
+a red flag for DNS cache poisoning or a hijacked local resolver.
 
 ---
 
-## Module 4: Run All Monitors Concurrently (lines 235–252)
+## Module 4: Run All Monitors, One After Another
 
 ```mermaid
 sequenceDiagram
     participant Main as run_all()
-    participant ARP as arp_monitor() &
-    participant DHCP as dhcp_monitor() &
-    participant DNS as dns_monitor() &
+    participant ARP as arp_monitor()
+    participant DHCP as dhcp_monitor()
+    participant DNS as dns_monitor()
 
-    Main->>ARP: launch in background, capture $!
-    Main->>DHCP: launch in background, capture $!
-    Main->>DNS: launch in background, capture $!
-    Main->>Main: trap INT/TERM -> kill all 3 PIDs
-    par All three run simultaneously for `duration` seconds
-        ARP->>ARP: sniff arp, alert on change/flap
-        DHCP->>DHCP: sniff DHCP, alert on >1 server
-        DNS->>DNS: sniff DNS, alert on conflicting answers
-    end
-    Main->>Main: wait pid_arp pid_dhcp pid_dns
-    Note over Main: blocks until all three finish<br/>(their own internal timeout expires)
+    Main->>ARP: call, wait for it to finish (duration seconds)
+    ARP-->>Main: returns
+    Main->>DHCP: call, wait for it to finish (duration seconds)
+    DHCP-->>Main: returns
+    Main->>DNS: call, wait for it to finish (duration seconds)
+    DNS-->>Main: returns
     Main-->>Main: log_info "All monitors finished"
 ```
 
 ```bash
-241 arp_monitor "$iface" "$duration" &
-242 local pid_arp=$!
-243 dhcp_monitor "$iface" "$duration" &
-244 local pid_dhcp=$!
-245 dns_monitor "$iface" "$duration" &
-246 local pid_dns=$!
-```
-`&` backgrounds each function call as its own subshell job; `$!` captures
-the PID of whatever was just backgrounded. Running all three
-simultaneously (rather than sequentially) means a single N-second window
-covers ARP, DHCP, and DNS at once instead of 3×N seconds total.
+run_all() {
+    local iface="$1" duration="$2"
+    require_root
+    log_info "Running ARP, then DHCP, then DNS monitor, ${duration}s each ..."
 
-```bash
-248 trap 'kill "$pid_arp" "$pid_dhcp" "$pid_dns" 2>/dev/null || true' INT TERM
-```
-If the user hits Ctrl+C (`INT`) or the process is asked to terminate
-(`TERM`) while all three are running, this ensures all three background
-jobs are killed together instead of orphaning `tcpdump` processes that
-would otherwise keep running invisibly in the background.
+    arp_monitor "$iface" "$duration"
+    dhcp_monitor "$iface" "$duration"
+    dns_monitor "$iface" "$duration"
 
-```bash
-250 wait "$pid_arp" "$pid_dhcp" "$pid_dns"
-251 log_info "All monitors finished. Full report: $REPORT"
+    log_info "All monitors finished. Full report: $REPORT"
+}
 ```
-`wait` blocks until all three background jobs finish (which happens
-naturally once their own internal `timeout "$duration"` expires), then
-prints a final summary.
+This is just three ordinary function calls, one after the other — no
+background jobs, no `&`, no `wait`. Each call blocks until that monitor's
+own `timeout $duration` window ends before moving to the next one, so a
+"run everything" pass takes roughly `3 × duration` seconds total. This is
+simpler to trace through than running all three in parallel (which would
+need background processes and signal handling), at the cost of taking
+three times as long.
 
 ---
 
-## Menu & Main Loop (lines 254–320)
+## Menu & Main Loop
 
 ```bash
-255 show_menu() { echo "..." ; }
+show_menu() { echo "..." ; }
 ```
 Pure display function — just prints the menu text, no logic.
 
 ```bash
-268 prompt_duration() {
-269     local d
-270     read -rp "Monitoring duration in seconds [default ${DEFAULT_DURATION}]: " d
-271     d="${d:-$DEFAULT_DURATION}"
-272     validate_duration "$d"
-273     echo "$d"
-274 }
+prompt_duration() {
+    local d
+    read -rp "Monitoring duration in seconds [default ${DEFAULT_DURATION}]: " d
+    d="${d:-$DEFAULT_DURATION}"
+    validate_duration "$d"
+    echo "$d"
+}
 ```
-`read -rp "prompt" d` shows a prompt and reads user input into `$d`.
-`${d:-$DEFAULT_DURATION}` — parameter expansion: if `$d` is empty (user
-just hit Enter), substitute the default instead. Then validate it and
-`echo` it back out so the caller can capture it (`dur="$(prompt_duration)"`).
+`read -rp "prompt" d` shows a prompt and reads the user's typed input into
+`$d`. `${d:-$DEFAULT_DURATION}` is parameter expansion meaning "use `$d`,
+but if it's empty (the user just hit Enter), use `$DEFAULT_DURATION`
+instead." Then validate it, and `echo` it back out so the caller can
+capture the result: `dur="$(prompt_duration)"`.
 
 ```bash
-276 main() {
-277     check_deps tcpdump dig ip awk grep sort timeout
-279     local iface
-280     iface="$(detect_iface)"
-281     read -rp "Network interface to monitor [default ${iface}]: " user_iface
-282     iface="${user_iface:-$iface}"
-283     validate_iface "$iface"
+main() {
+    check_deps tcpdump dig ip awk grep sort cut timeout
+
+    local iface
+    iface="$(detect_iface)"
+    read -rp "Network interface to monitor [default ${iface}]: " user_iface
+    iface="${user_iface:-$iface}"
+    validate_iface "$iface"
 ```
-Entry point: check every tool the *whole script* might need up front (fail
-fast before prompting for anything), auto-detect a sensible default
-interface, let the user override it, then validate whatever they typed
+Entry point: check every tool the *whole script* might need, up front
+(fail fast before prompting for anything), auto-detect a sensible default
+interface, let the user override it, and validate whatever they typed
 before trusting it anywhere else.
 
 ```bash
-285 while true; do
-286     show_menu
-287     read -rp "Choose an option: " choice
-288     case "$choice" in
-289         1) dur="$(prompt_duration)"; arp_monitor "$iface" "$dur" ;;
-290         2) dur="$(prompt_duration)"; dhcp_monitor "$iface" "$dur" ;;
-291         3) dur="$(prompt_duration)"; dns_monitor "$iface" "$dur" ;;
-292         4) read -rp "..." domain; dns_crosscheck "$domain" || true ;;
-293         5) dur="$(prompt_duration)"; run_all "$iface" "$dur" ;;
-294         0) log_info "Exiting. Report saved to $REPORT"; exit 0 ;;
-295         *) log_error "Invalid option: $choice" ;;
-296     esac
-297 done
-```
-An infinite loop (`while true`) that re-shows the menu after every action,
-so the user can run multiple monitors in one session without restarting
-the script. `case`/`esac` is the required case-statement construct,
-dispatching on the user's numeric choice. `4) ... || true` prevents a
-failed DNS lookup (`dns_crosscheck` returning 1) from tripping `set -e` and
-killing the whole menu loop — every other branch is allowed to propagate
-errors normally since those functions handle their own `exit` internally
-via `require_root`/`check_deps`. `0)` is the only way out, cleanly logging
-where the report was saved before exiting with status `0` (success).
+    while true; do
+        show_menu
+        read -rp "Choose an option: " choice
+        case "$choice" in
+            1) dur="$(prompt_duration)"; arp_monitor "$iface" "$dur" ;;
+            2) dur="$(prompt_duration)"; dhcp_monitor "$iface" "$dur" ;;
+            3) dur="$(prompt_duration)"; dns_monitor "$iface" "$dur" ;;
+            4) read -rp "..." domain; dns_crosscheck "$domain" || true ;;
+            5) dur="$(prompt_duration)"; run_all "$iface" "$dur" ;;
+            0) log_info "Exiting. Report saved to $REPORT"; exit 0 ;;
+            *) log_error "Invalid option: $choice" ;;
+        esac
+    done
+}
 
-```bash
-320 main "$@"
+main "$@"
 ```
-Kicks everything off, forwarding any command-line arguments the script was
-invoked with (currently unused, but this is standard practice so the
-script would still work correctly if flags were added later).
+An infinite loop (`while true`) re-shows the menu after every action, so
+you can run multiple monitors in one session without restarting the
+script. `case`/`esac` is the required case-statement construct, dispatching
+on the user's numeric choice. Option `4` has `|| true` after it, so a
+failed DNS lookup (which makes `dns_crosscheck` `return 1`) doesn't trip
+`set -e` and kill the whole menu loop — every other option is allowed to
+propagate errors normally, since those functions already handle their own
+`exit` internally via `require_root`/`check_deps`. `0` is the only way out,
+logging where the report was saved before a clean `exit 0`.
+
+Finally, `main "$@"` kicks everything off, forwarding any command-line
+arguments the script was invoked with (unused today, but standard practice
+so the script would still behave correctly if flags were added later).

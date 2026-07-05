@@ -3,12 +3,20 @@
 # netspoof_detector.sh — ARP / DHCP / DNS Spoofing Detector
 # CYBR 352 Project
 #
-# Passively monitors a local network segment for the three most common
-# link-layer / L3 spoofing attacks:
-#   1) ARP Spoofing   — IP-to-MAC binding changes ("MAC flapping")
-#   2) Rogue DHCP     — more than one DHCP server answering on the segment
-#   3) DNS Spoofing   — conflicting DNS answers for the same query, or a
-#                        mismatch against a trusted resolver
+# Captures network traffic for a fixed time window, then looks for the
+# signatures of three common spoofing attacks:
+#   1) ARP Spoofing   — an IP address's MAC address changes
+#   2) Rogue DHCP     — more than one DHCP server answers on the segment
+#   3) DNS Spoofing   — two different answers arrive for the same DNS query
+#
+# Design note: to keep the logic easy to follow, each monitor works in two
+# simple steps instead of parsing packets live:
+#   Step 1: run tcpdump for N seconds and save everything to a temp file.
+#   Step 2: read that file with plain grep/awk/sort/uniq and decide what
+#           to alert on.
+# This trades a little bit of "real-time" responsiveness for code that only
+# uses beginner-level Bash tools (no regex capture groups, no associative
+# arrays).
 #
 # Must be run as root (raw packet capture requires it).
 # ==============================================================================
@@ -27,6 +35,8 @@ mkdir -p "$LOG_DIR"
 touch "$ARP_DB"
 
 # ── Logging Helpers ──────────────────────────────────────────────────────────
+# Informational messages go to stdout; alerts/errors also go to stderr so
+# they never get lost if the script's normal output is redirected/piped.
 log_info()  { echo "[INFO]  $(date '+%T') $*" | tee -a "$REPORT"; }
 log_alert() { echo "[ALERT] $(date '+%T') $*" | tee -a "$REPORT" >&2; }
 log_error() { echo "[ERROR] $(date '+%T') $*" >&2; }
@@ -34,12 +44,14 @@ log_error() { echo "[ERROR] $(date '+%T') $*" >&2; }
 # ── Dependency Checker ───────────────────────────────────────────────────────
 # Usage: check_deps tcpdump dig ip awk grep timeout
 check_deps() {
-    local missing=()
+    local missing=""
     for cmd in "$@"; do
-        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            missing="$missing $cmd"
+        fi
     done
-    if (( ${#missing[@]} > 0 )); then
-        log_error "Missing required tool(s): ${missing[*]}"
+    if [[ -n "$missing" ]]; then
+        log_error "Missing required tool(s):$missing"
         log_error "Install with: sudo apt install tcpdump dnsutils iproute2"
         exit 1
     fi
@@ -73,67 +85,91 @@ validate_iface() {
 }
 
 # ── Input Validation ─────────────────────────────────────────────────────────
+# Uses simple "case" pattern matching instead of regex, so it's easy to read
+# for anyone who knows basic glob patterns (*, ?, [...]).
 validate_duration() {
     local d="$1"
-    if ! [[ "$d" =~ ^[0-9]+$ ]] || (( d < 5 )); then
-        log_error "Duration must be a whole number of seconds, >= 5. Got: '$d'"
+    case "$d" in
+        ''|*[!0-9]*)
+            log_error "Duration must be a whole number of seconds. Got: '$d'"
+            exit 1
+            ;;
+    esac
+    if [[ "$d" -lt 5 ]]; then
+        log_error "Duration must be at least 5 seconds. Got: '$d'"
         exit 1
     fi
 }
 
 validate_domain() {
     local d="$1"
-    if ! [[ "$d" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$ ]]; then
-        log_error "'$d' does not look like a valid domain name."
-        exit 1
-    fi
+    case "$d" in
+        *.*[a-zA-Z]*)
+            : # contains a dot and at least one letter -- good enough
+            ;;
+        *)
+            log_error "'$d' does not look like a valid domain name."
+            exit 1
+            ;;
+    esac
 }
 
 # ── Module 1: ARP Spoof Monitor ──────────────────────────────────────────────
 # Detects IP->MAC binding changes (classic ARP cache poisoning signature).
 # Persists known bindings in $ARP_DB so it also catches attacks that started
-# before this run (e.g. compare against a baseline captured earlier).
+# before this run (compares against a baseline captured earlier).
 arp_monitor() {
     local iface="$1" duration="$2"
     require_root
-    check_deps tcpdump awk grep timeout
+    check_deps tcpdump awk grep sort timeout
 
     log_info "ARP monitor started on '$iface' for ${duration}s (baseline: $(wc -l < "$ARP_DB") known bindings)"
 
-    declare -A seen_macs_per_ip
-    local flap_count=0 new_binding_count=0
+    local tmp_capture tmp_pairs tmp_unique
+    tmp_capture="$(mktemp)"
+    tmp_pairs="$(mktemp)"
+    tmp_unique="$(mktemp)"
 
-    while IFS= read -r line; do
-        # Example line: "Reply 192.168.56.10 is-at 08:00:27:aa:bb:cc, length 46"
-        if [[ "$line" =~ Reply\ ([0-9]{1,3}(\.[0-9]{1,3}){3})\ is-at\ ([0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}) ]]; then
-            local ip="${BASH_REMATCH[1]}" mac="${BASH_REMATCH[3]}"
-            local known
-            known="$(grep -m1 "^${ip} " "$ARP_DB" 2>/dev/null | awk '{print $2}' || true)"
+    # Step 1: capture ARP traffic for a fixed window.
+    timeout "$duration" tcpdump -l -n -i "$iface" arp > "$tmp_capture" 2>/dev/null
 
-            if [[ -z "$known" ]]; then
-                echo "$ip $mac" >> "$ARP_DB"
-                new_binding_count=$((new_binding_count + 1))
-                log_info "New binding learned: $ip -> $mac"
-            elif [[ "$known" != "$mac" ]]; then
-                flap_count=$((flap_count + 1))
-                log_alert "ARP SPOOF SUSPECTED: $ip was $known, now claimed by $mac"
-                sed -i "s/^${ip} .*/${ip} ${mac}/" "$ARP_DB"
-            fi
+    # Step 2: pull "IP MAC" out of every reply line, e.g.:
+    #   "14:22:10.123456 ARP, Reply 192.168.56.10 is-at 08:00:27:aa:bb:cc, length 46"
+    # Field 4 is the IP, field 6 is the MAC (with a trailing comma removed).
+    grep "Reply" "$tmp_capture" \
+        | awk '{gsub(",", "", $6); print $4, $6}' > "$tmp_pairs"
 
-            # Track how many distinct MACs claim this IP during THIS run only
-            seen_macs_per_ip["$ip"]="${seen_macs_per_ip[$ip]:-}${mac} "
+    local new_binding_count=0
+    local flap_alert_count=0
+
+    while read -r ip mac; do
+        [[ -z "$ip" ]] && continue
+        local known
+        known="$(grep "^${ip} " "$ARP_DB" | awk '{print $2}')"
+
+        if [[ -z "$known" ]]; then
+            echo "$ip $mac" >> "$ARP_DB"
+            new_binding_count=$((new_binding_count + 1))
+            log_info "New binding learned: $ip -> $mac"
+        elif [[ "$known" != "$mac" ]]; then
+            flap_alert_count=$((flap_alert_count + 1))
+            log_alert "ARP SPOOF SUSPECTED: $ip was $known, now claimed by $mac"
+            sed -i "s/^${ip} .*/${ip} ${mac}/" "$ARP_DB"
         fi
-    done < <(timeout "$duration" tcpdump -l -n -i "$iface" arp 2>/dev/null)
+    done < "$tmp_pairs"
 
-    for ip in "${!seen_macs_per_ip[@]}"; do
-        local unique_count
-        unique_count=$(echo "${seen_macs_per_ip[$ip]}" | tr ' ' '\n' | sort -u | grep -c .)
-        if (( unique_count > 1 )); then
-            log_alert "MAC FLAPPING for $ip: ${unique_count} different MACs seen in ${duration}s"
+    # An IP claimed by more than one distinct MAC during this single window
+    # ("flapping") is a stronger real-time signal than the baseline check
+    # above, since it doesn't need a prior run to compare against.
+    sort -u "$tmp_pairs" > "$tmp_unique"
+    awk '{print $1}' "$tmp_unique" | sort | uniq -c | while read -r count ip; do
+        if [[ "$count" -gt 1 ]]; then
+            log_alert "MAC FLAPPING for $ip: $count different MACs seen in ${duration}s"
         fi
     done
 
-    log_info "ARP monitor finished. New bindings: $new_binding_count, Flap alerts: $flap_count"
+    rm -f "$tmp_capture" "$tmp_pairs" "$tmp_unique"
+    log_info "ARP monitor finished. New bindings: $new_binding_count, Flap alerts: $flap_alert_count"
 }
 
 # ── Module 2: Rogue DHCP Server Monitor ─────────────────────────────────────
@@ -142,34 +178,37 @@ arp_monitor() {
 dhcp_monitor() {
     local iface="$1" duration="$2"
     require_root
-    check_deps tcpdump awk sort timeout
+    check_deps tcpdump awk grep sort timeout
 
     log_info "DHCP monitor started on '$iface' for ${duration}s"
 
-    local tmp_servers
-    tmp_servers="$(mktemp)"
-    trap 'rm -f "$tmp_servers"' RETURN
+    local tmp_capture="$(mktemp)"
+    local tmp_servers="$(mktemp)"
 
-    while IFS= read -r line; do
-        # Example: "IP 192.168.56.1.67 > 192.168.56.255.68: BOOTP/DHCP, Reply, length 300"
-        if [[ "$line" =~ IP\ ([0-9]{1,3}(\.[0-9]{1,3}){3})\.67\ \>.*BOOTP/DHCP,\ Reply ]]; then
-            echo "${BASH_REMATCH[1]}" >> "$tmp_servers"
-        fi
-    done < <(timeout "$duration" tcpdump -l -n -i "$iface" udp and \(port 67 or port 68\) 2>/dev/null)
+    # Step 1: capture DHCP traffic for a fixed window.
+    timeout "$duration" tcpdump -l -n -i "$iface" udp and \(port 67 or port 68\) \
+        > "$tmp_capture" 2>/dev/null
 
-    local unique_servers
-    unique_servers="$(sort -u "$tmp_servers" 2>/dev/null || true)"
-    local count
-    count=$(echo "$unique_servers" | grep -c . || true)
+    # Step 2: keep only server replies, e.g.:
+    #   "IP 192.168.56.1.67 > 192.168.56.255.68: BOOTP/DHCP, Reply, length 300"
+    # Field 2 is "<server_ip>.67" -- strip the ".67" to get just the IP.
+    grep -E "\.67 > .*BOOTP/DHCP, Reply" "$tmp_capture" \
+        | awk '{sub(/\.67$/, "", $2); print $2}' > "$tmp_servers"
 
-    if (( count == 0 )); then
+    local unique_servers count
+    unique_servers="$(sort -u "$tmp_servers")"
+    count=$(echo "$unique_servers" | grep -c .)
+
+    if [[ "$count" -eq 0 ]]; then
         log_info "No DHCP server traffic observed in this window."
-    elif (( count == 1 )); then
+    elif [[ "$count" -eq 1 ]]; then
         log_info "Single DHCP server observed: $unique_servers (normal)"
     else
         log_alert "ROGUE DHCP SUSPECTED: ${count} distinct DHCP servers responded:"
-        while IFS= read -r s; do log_alert "   - $s"; done <<< "$unique_servers"
+        echo "$unique_servers" | while read -r s; do log_alert "   - $s"; done
     fi
+
+    rm -f "$tmp_capture" "$tmp_servers"
 }
 
 # ── Module 3: DNS Spoof Monitor ─────────────────────────────────────────────
@@ -180,29 +219,44 @@ dhcp_monitor() {
 dns_monitor() {
     local iface="$1" duration="$2"
     require_root
-    check_deps tcpdump awk timeout
+    check_deps tcpdump awk grep sort cut timeout
 
     log_info "DNS monitor started on '$iface' for ${duration}s (passive mode)"
 
-    declare -A txn_answer
+    local tmp_capture tmp_fields tmp_pairs tmp_conflicts
+    tmp_capture="$(mktemp)"
+    tmp_fields="$(mktemp)"
+    tmp_pairs="$(mktemp)"
+    tmp_conflicts="$(mktemp)"
 
-    while IFS= read -r line; do
-        # Example: "IP 192.168.56.1.53 > 192.168.56.10.54321: 51234 1/0/0 example.com. A 93.184.216.34 (60)"
-        if [[ "$line" =~ IP\ ([0-9.]+)\.53\ \>\ [0-9.]+\.[0-9]+:\ ([0-9]+)\ [^[:space:]]+\ ([^[:space:]]+)\ A\ ([0-9.]+) ]]; then
-            local server="${BASH_REMATCH[1]}" txn="${BASH_REMATCH[2]}"
-            local domain="${BASH_REMATCH[3]}" answer="${BASH_REMATCH[4]}"
-            local key="${server}:${answer}"
+    # Step 1: capture DNS traffic for a fixed window.
+    timeout "$duration" tcpdump -l -n -i "$iface" udp port 53 > "$tmp_capture" 2>/dev/null
 
-            if [[ -z "${txn_answer[$txn]:-}" ]]; then
-                txn_answer["$txn"]="$key"
-            elif [[ "${txn_answer[$txn]}" != "$key" ]]; then
-                log_alert "DNS SPOOF SUSPECTED: conflicting answers for txn-id $txn ($domain)"
-                log_alert "   first:  ${txn_answer[$txn]}"
-                log_alert "   second: $key"
-            fi
-        fi
-    done < <(timeout "$duration" tcpdump -l -n -i "$iface" udp port 53 2>/dev/null)
+    # Step 2: keep only DNS responses with an A-record answer, e.g.:
+    #   "IP 192.168.56.1.53 > 192.168.56.10.54321: 51234 1/0/0 example.com. A 93.184.216.34 (60)"
+    # Fields: $3=server.53  $6=txn-id  $8=domain  $10=answer-ip
+    grep -E "\.53 > " "$tmp_capture" | grep " A " \
+        | awk '{sub(/\.53$/, "", $3); print $6, $3, $10, $8}' > "$tmp_fields"
 
+    # One line per (transaction-id, server:answer) combination, de-duplicated.
+    awk '{print $1, $2":"$3}' "$tmp_fields" | sort -u > "$tmp_pairs"
+
+    # If the same transaction id shows up more than once here, it means two
+    # DIFFERENT answers arrived for the same query -- the DNS-spoofing
+    # race-condition signature.
+    cut -d' ' -f1 "$tmp_pairs" | sort | uniq -c \
+        | awk '$1 > 1 {print $2}' > "$tmp_conflicts"
+
+    while read -r txn; do
+        local domain
+        domain="$(awk -v t="$txn" '$1 == t {print $4; exit}' "$tmp_fields")"
+        log_alert "DNS SPOOF SUSPECTED: conflicting answers for txn-id $txn ($domain)"
+        grep "^${txn} " "$tmp_pairs" | while read -r _ answer; do
+            log_alert "   seen: $answer"
+        done
+    done < "$tmp_conflicts"
+
+    rm -f "$tmp_capture" "$tmp_fields" "$tmp_pairs" "$tmp_conflicts"
     log_info "DNS passive monitor finished."
 }
 
@@ -214,8 +268,8 @@ dns_crosscheck() {
     log_info "Cross-checking '$domain' against system resolver vs. trusted resolver ($TRUSTED_DNS)"
 
     local local_answer trusted_answer
-    local_answer="$(dig +short +time=3 +tries=1 "$domain" A | sort -u | tr '\n' ',' || true)"
-    trusted_answer="$(dig +short +time=3 +tries=1 "@${TRUSTED_DNS}" "$domain" A | sort -u | tr '\n' ',' || true)"
+    local_answer="$(dig +short +time=3 +tries=1 "$domain" A | sort -u | tr '\n' ',')"
+    trusted_answer="$(dig +short +time=3 +tries=1 "@${TRUSTED_DNS}" "$domain" A | sort -u | tr '\n' ',')"
 
     if [[ -z "$local_answer" || -z "$trusted_answer" ]]; then
         log_error "Could not resolve '$domain' via one or both resolvers."
@@ -232,22 +286,19 @@ dns_crosscheck() {
     fi
 }
 
-# ── Module 4: Run all monitors concurrently ─────────────────────────────────
+# ── Module 4: Run all monitors one after another ────────────────────────────
+# (Kept sequential instead of backgrounded/parallel jobs, so the control
+# flow is a plain series of function calls -- easier to trace than
+# background processes + wait.)
 run_all() {
     local iface="$1" duration="$2"
     require_root
-    log_info "Running ARP + DHCP + DNS monitors in parallel for ${duration}s ..."
+    log_info "Running ARP, then DHCP, then DNS monitor, ${duration}s each ..."
 
-    arp_monitor "$iface" "$duration" &
-    local pid_arp=$!
-    dhcp_monitor "$iface" "$duration" &
-    local pid_dhcp=$!
-    dns_monitor "$iface" "$duration" &
-    local pid_dns=$!
+    arp_monitor "$iface" "$duration"
+    dhcp_monitor "$iface" "$duration"
+    dns_monitor "$iface" "$duration"
 
-    trap 'kill "$pid_arp" "$pid_dhcp" "$pid_dns" 2>/dev/null || true' INT TERM
-
-    wait "$pid_arp" "$pid_dhcp" "$pid_dns"
     log_info "All monitors finished. Full report: $REPORT"
 }
 
@@ -260,7 +311,7 @@ show_menu() {
     echo " [2] Start DHCP Spoof Monitor"
     echo " [3] Start DNS Spoof Monitor (passive)"
     echo " [4] DNS Cross-Check a Domain (active)"
-    echo " [5] Run ALL monitors together"
+    echo " [5] Run ALL monitors, one after another"
     echo " [0] Exit"
     echo "================================================"
 }
@@ -274,7 +325,7 @@ prompt_duration() {
 }
 
 main() {
-    check_deps tcpdump dig ip awk grep sort timeout
+    check_deps tcpdump dig ip awk grep sort cut timeout
 
     local iface
     iface="$(detect_iface)"
