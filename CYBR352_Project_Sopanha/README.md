@@ -92,40 +92,151 @@ interface that doesn't exist, it'll tell you immediately:
 ================================================
 Choose an option:
 ```
-Type the number of what you want to run and press Enter. Here's what
-happens with each:
+Type the number of what you want to run and press Enter. A full worked
+example follows for each option below.
 
-**Option 1 — ARP Spoof Monitor**
+---
+
+#### Option 1 — Start ARP Spoof Monitor
+
+**What you type:**
 ```
-Monitoring duration in seconds [default 30]: 
+Choose an option: 1
+Monitoring duration in seconds [default 30]: 30
 ```
-Press Enter to accept 30 seconds, or type your own number (minimum 5).
-The tool then silently captures ARP traffic on your chosen interface for
-that many seconds, printing `[INFO]` lines as it learns IP→MAC bindings,
-and `[ALERT]` lines if any binding changes unexpectedly. When the timer
-ends, it prints a one-line summary and returns you to the menu.
+(Press Enter alone to accept the default 30 seconds, or type your own
+number — minimum 5 seconds.)
 
-**Option 2 — ICMP Redirect Monitor**
-Same duration prompt as above. Captures ICMP traffic for that window and
-alerts if any ICMP Redirect message is seen (which should never happen on
-a normal network).
+**What happens:** the tool silently captures ARP traffic on your chosen
+interface for 30 seconds. Every IP→MAC pairing it observes gets checked
+against `logs/arp_bindings.db` (a running baseline from all previous
+runs).
 
-**Option 3 — DNS Cross-Check**
+**What you'll see (nothing suspicious happening):**
 ```
-Domain to check (e.g. example.com): 
+[INFO]  14:20:01 ARP monitor started on 'eth0' for 30s (baseline: 0 known bindings)
+[INFO]  14:20:03 New binding learned: 192.168.56.1 -> 08:00:27:11:22:33
+[INFO]  14:20:04 New binding learned: 192.168.56.10 -> 08:00:27:aa:bb:cc
+[INFO]  14:20:31 ARP monitor finished. New bindings: 2, Flap alerts: 0
 ```
-Type any domain name. This one is instant — no waiting window — it
-immediately resolves the domain via your system's DNS resolver and via a
-trusted external resolver (`1.1.1.1`), then tells you if they agree or
-not.
+**What you'll see if a binding changes mid-run (spoofing signature):**
+```
+[ALERT] 14:25:09 ARP SPOOF SUSPECTED: 192.168.56.1 was 08:00:27:11:22:33, now claimed by 08:00:27:de:ad:be
+[ALERT] 14:25:33 MAC FLAPPING for 192.168.56.1: 2 different MACs seen in 30s
+```
+When the timer ends, you're returned to the main menu automatically.
 
-**Option 4 — Run ALL monitors together**
-Asks for a duration, then a domain, then runs ARP, ICMP Redirect, and DNS
-Cross-Check back-to-back automatically — useful if you want a single
-combined report instead of running each module separately.
+---
 
-**Option 0 — Exit**
-Cleanly exits and tells you where your full log file was saved.
+#### Option 2 — Start ICMP Redirect Monitor
+
+**What you type:**
+```
+Choose an option: 2
+Monitoring duration in seconds [default 30]: 30
+```
+Same duration prompt as option 1.
+
+**What happens:** captures all ICMP traffic on your interface for the
+chosen window and checks every packet for an ICMP Redirect message (type
+5) — a message type that should essentially never appear on a normal flat
+network.
+
+**What you'll see (nothing suspicious happening):**
+```
+[INFO]  14:30:01 ICMP Redirect monitor started on 'eth0' for 30s
+[INFO]  14:30:31 No ICMP redirect traffic observed in this window.
+```
+**What you'll see if a redirect is captured:**
+```
+[ALERT] 14:32:10 ICMP REDIRECT SPOOF SUSPECTED: 1 redirect message(s) seen:
+[ALERT] 14:32:10    - 192.168.56.1 > 192.168.56.10: ICMP redirect 192.168.56.10 to host 192.168.56.99, length 36
+```
+When the timer ends, you're returned to the main menu automatically.
+
+---
+
+#### Option 3 — DNS Cross-Check a Domain
+
+**What you type:**
+```
+Choose an option: 3
+Domain to check (e.g. example.com): example.com
+```
+No waiting window — this one runs instantly.
+
+**What happens:** the tool resolves your domain twice — once using
+whatever DNS server your system is currently configured to use, and once
+by explicitly querying a trusted external resolver (`1.1.1.1`) — then
+compares the two answers.
+
+**What you'll see (resolver is trustworthy, answers agree):**
+```
+[INFO]  11:11:10 Cross-checking 'example.com' against system resolver vs. trusted resolver (1.1.1.1)
+[INFO]  11:11:11 System resolver  -> 93.184.216.34,
+[INFO]  11:11:11 Trusted resolver -> 93.184.216.34,
+[INFO]  11:11:11 No mismatch. 'example.com' resolves consistently.
+```
+**What you'll see if the answers disagree (possible DNS tampering):**
+```
+[ALERT] 11:49:49 DNS MISMATCH for 'example.com': system resolver disagrees with trusted resolver.
+```
+**Note:** some real-world domains (Google, Cloudflare, etc.) legitimately
+return different IPs to different resolvers due to CDN load-balancing —
+that's not an attack, just normal behavior for those domains. This module
+is most reliable against domains with a single stable IP.
+
+You're returned to the main menu automatically.
+
+---
+
+#### Option 4 — Run ALL monitors, one after another
+
+**What you type:**
+```
+Choose an option: 4
+Monitoring duration in seconds [default 30]: 30
+Domain to check (e.g. example.com): example.com
+```
+It asks for both a duration (used for the ARP and ICMP modules) and a
+domain (used for the DNS cross-check at the end).
+
+**What happens:** runs ARP monitor for the full duration, then ICMP
+Redirect monitor for the full duration, then the DNS cross-check — all
+automatically, one after another, with a single combined summary at the
+end. This takes roughly `2 × duration` seconds plus a moment for the DNS
+check.
+
+**What you'll see:**
+```
+[INFO]  15:00:00 Running ARP, then ICMP Redirect, then DNS cross-check ...
+[INFO]  15:00:00 ARP monitor started on 'eth0' for 30s (baseline: 2 known bindings)
+[INFO]  15:00:30 ARP monitor finished. New bindings: 0, Flap alerts: 0
+[INFO]  15:00:30 ICMP Redirect monitor started on 'eth0' for 30s
+[INFO]  15:01:00 No ICMP redirect traffic observed in this window.
+[INFO]  15:01:00 Cross-checking 'example.com' against system resolver vs. trusted resolver (1.1.1.1)
+[INFO]  15:01:01 System resolver  -> 93.184.216.34,
+[INFO]  15:01:01 Trusted resolver -> 93.184.216.34,
+[INFO]  15:01:01 No mismatch. 'example.com' resolves consistently.
+[INFO]  15:01:01 All monitors finished. Full report: logs/report_2026-07-08_150000.log
+```
+Any `[ALERT]` line from any of the three modules would appear inline, in
+the same combined run.
+
+---
+
+#### Option 0 — Exit
+
+**What you type:**
+```
+Choose an option: 0
+```
+**What happens:**
+```
+[INFO]  15:05:00 Exiting. Report saved to logs/report_2026-07-08_143001.log
+```
+Cleanly exits and tells you exactly where your full session's log file
+was saved, so you know what to open/attach afterward.
 
 ### Step 5 — Read the results
 

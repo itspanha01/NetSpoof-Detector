@@ -23,7 +23,8 @@
 
 set -euo pipefail
 
-# ── Global Configuration ─────────────────────────────────────────────────────
+# Global Configuration
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="${SCRIPT_DIR}/logs"
 ARP_DB="${LOG_DIR}/arp_bindings.db"
@@ -34,12 +35,13 @@ DEFAULT_DURATION=30            # seconds, used when user doesn't override
 mkdir -p "$LOG_DIR"
 touch "$ARP_DB"
 
-# ── Color Codes (terminal display only -- never written to the log file) ───
+# Color Codes (terminal display only -- never written to the log file)
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
-NC='\033[0m'   # "No Color" -- resets back to the terminal's default
+NC='\033[0m'   # "No Color" resets back to the terminal's default
 
-# ── Logging Helpers ──────────────────────────────────────────────────────────
+# Logging Helpers
+
 # Informational messages go to stdout; alerts/errors also go to stderr so
 # they never get lost if the script's normal output is redirected/piped.
 # Alerts/errors are shown in color on the terminal, but the color codes are
@@ -55,8 +57,9 @@ log_error() {
     echo -e "${YELLOW}${msg}${NC}" >&2
 }
 
-# ── Dependency Checker ───────────────────────────────────────────────────────
+# Dependency Checker
 # Usage: check_deps tcpdump dig ip awk grep timeout
+
 check_deps() {
     local missing=""
     for cmd in "$@"; do
@@ -71,7 +74,8 @@ check_deps() {
     fi
 }
 
-# ── Root Check ───────────────────────────────────────────────────────────────
+# Root Check
+
 require_root() {
     if [[ $EUID -ne 0 ]]; then
         log_error "This mode requires root (raw packet capture). Re-run with sudo."
@@ -79,7 +83,7 @@ require_root() {
     fi
 }
 
-# ── Interface Detection / Validation ────────────────────────────────────────
+# Interface Detection / Validation
 detect_iface() {
     local iface
     iface="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
@@ -98,7 +102,8 @@ validate_iface() {
     fi
 }
 
-# ── Input Validation ─────────────────────────────────────────────────────────
+# Input Validation
+
 # Uses simple "case" pattern matching instead of regex, so it's easy to read
 # for anyone who knows basic glob patterns (*, ?, [...]).
 validate_duration() {
@@ -128,7 +133,8 @@ validate_domain() {
     esac
 }
 
-# ── Module 1: ARP Spoof Monitor ──────────────────────────────────────────────
+# Module 1: ARP Spoof Monitor
+
 # Detects IP->MAC binding changes (classic ARP cache poisoning signature).
 # Persists known bindings in $ARP_DB so it also catches attacks that started
 # before this run (compares against a baseline captured earlier).
@@ -191,7 +197,8 @@ arp_monitor() {
     log_info "ARP monitor finished. New bindings: $new_binding_count, Flap alerts: $flap_alert_count"
 }
 
-# ── Module 2: ICMP Redirect Monitor ─────────────────────────────────────────
+# Module 2: ICMP Redirect Monitor
+
 # Sniffs for ICMP Redirect messages (type 5). Legitimate flat/lab networks
 # essentially never generate these -- redirects are a router-to-host hint for
 # more efficient routing -- so any occurrence during the window is treated as
@@ -231,7 +238,8 @@ icmp_redirect_monitor() {
     rm -f "$tmp_capture" "$tmp_redirects"
 }
 
-# ── Module 3: DNS Spoof Detector (active cross-check) ───────────────────────
+# Module 3: DNS Spoof Detector (active cross-check)
+
 # Resolves a domain via the system's own resolver and via a known-trusted
 # external resolver, then compares the two. Disagreement between them is
 # treated as evidence of DNS spoofing/tampering somewhere on the path.
@@ -261,7 +269,8 @@ dns_crosscheck() {
     fi
 }
 
-# ── Module 4: Run all monitors one after another ────────────────────────────
+# Module 4: Run all monitors one after another
+
 # (Kept sequential instead of backgrounded/parallel jobs, so the control
 # flow is a plain series of function calls -- easier to trace than
 # background processes + wait.)
@@ -277,7 +286,7 @@ run_all() {
     log_info "All monitors finished. Full report: $REPORT"
 }
 
-# ── Menu ─────────────────────────────────────────────────────────────────────
+# Menu
 show_menu() {
     echo "================================================"
     echo " Network Spoofing Detector"
