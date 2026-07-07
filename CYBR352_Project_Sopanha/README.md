@@ -7,15 +7,21 @@ segment for the three most common spoofing/MITM attacks:
 
 - **ARP Spoofing** — detects when an IP address's MAC binding changes
   ("MAC flapping"), the classic signature of tools like `arpspoof`/`ettercap`.
-- **Rogue DHCP** — detects more than one DHCP server answering client
-  requests on the same segment.
-- **DNS Spoofing** — detects conflicting DNS answers for the same query
-  (race-condition spoof signature) and cross-checks resolved domains against
-  a trusted external resolver.
+- **ICMP Redirect Spoofing** — detects forged ICMP Redirect messages, which
+  legitimate flat lab networks essentially never generate, and which an
+  attacker can use to reroute a victim's traffic through a machine they
+  control.
+- **DNS Spoofing** — actively cross-checks a resolved domain against a
+  trusted external resolver and flags a mismatch.
 
 Team: _\<your name(s) / student ID(s) here>_
 Topic: Cybersecurity-related task — Network Spoofing Detection (custom topic,
 not from the example list).
+
+This project also includes a full offensive attack-chain narrative —
+reconnaissance, Metasploit exploitation of Metasploitable2, post-exploitation,
+then a network-layer MITM pivot that this detector catches — documented in
+[`EXPLOITATION_GUIDE.md`](./EXPLOITATION_GUIDE.md).
 
 ## 2. Dependencies
 
@@ -26,7 +32,7 @@ sudo apt update
 sudo apt install tcpdump dnsutils iproute2 shellcheck
 ```
 
-- `tcpdump` — raw packet capture (ARP/DHCP/DNS monitors)
+- `tcpdump` — raw packet capture (ARP/ICMP/DNS monitors)
 - `dig` (from `dnsutils`) — active DNS cross-check
 - `ip` (from `iproute2`) — interface auto-detection/validation
 - `shellcheck` — static analysis (dev-time only)
@@ -48,10 +54,9 @@ then presented with a menu:
  CYBR 352 — Network Spoofing Detector
 ================================================
  [1] Start ARP Spoof Monitor
- [2] Start DHCP Spoof Monitor
- [3] Start DNS Spoof Monitor (passive)
- [4] DNS Cross-Check a Domain (active)
- [5] Run ALL monitors together
+ [2] Start ICMP Redirect Monitor
+ [3] DNS Cross-Check a Domain
+ [4] Run ALL monitors together
  [0] Exit
 ================================================
 ```
@@ -95,10 +100,9 @@ Network interface to monitor [default eth0]: wlan9
 | `detect_iface` / `validate_iface` | Finds/validates the network interface | interface name (validate) | interface name / exit 1 on invalid |
 | `validate_duration` / `validate_domain` | Input validation for user-supplied values | raw string | exits 1 on invalid input |
 | `arp_monitor` | Sniffs ARP replies, tracks IP→MAC bindings, alerts on change/flapping | interface, duration | alerts to `logs/report_*.log` |
-| `dhcp_monitor` | Sniffs DHCP server replies, alerts if >1 distinct server IP | interface, duration | alerts to log |
-| `dns_monitor` | Sniffs DNS responses, alerts on conflicting answers per transaction ID | interface, duration | alerts to log |
+| `icmp_redirect_monitor` | Sniffs ICMP traffic, alerts on any redirect message seen | interface, duration | alerts to log |
 | `dns_crosscheck` | Actively resolves a domain via system + trusted resolver and compares | domain name | alert on mismatch |
-| `run_all` | Runs ARP, then DHCP, then DNS monitor in sequence (each for the given duration) | interface, duration | consolidated log |
+| `run_all` | Runs ARP, then ICMP Redirect (each for the given duration), then DNS cross-check | interface, duration, domain | consolidated log |
 
 ## 6. Testing Setup (Kali + Metasploitable2 lab)
 
@@ -112,11 +116,16 @@ Network interface to monitor [default eth0]: wlan9
    sudo arpspoof -i eth0 -t <metasploitable_ip> <gateway_ip>
    ```
 5. Observe the detector log an `ALERT` for the changed MAC binding.
-6. For DHCP: stand up a second, unauthorized DHCP server (e.g. `dnsmasq` on a
-   third VM) on the same segment and run option 2 — the detector should flag
-   >1 distinct server IP.
-7. For DNS: use `dnsspoof` (dsniff) or Ettercap's `dns_spoof` plugin against a
-   query originating from Metasploitable2, while running option 3 on Kali.
+6. For ICMP Redirect: forge a redirect message with `hping3` (spoofed as
+   coming from the real gateway, aimed at Metasploitable2) while running
+   option 2 on Kali:
+   ```bash
+   sudo hping3 --icmp --icmptype 5 -a <gateway_ip> -d 56 <metasploitable_ip> -c 1
+   ```
+   The detector should flag the redirect message.
+7. For DNS: run option 3 (DNS Cross-Check) on Kali against any domain — it
+   compares the system resolver's answer to a trusted external resolver
+   (`1.1.1.1`) with no attack setup required.
 
 **Ethical use only**: only run these attacks against systems/networks you own
 or are explicitly authorized to test (your own lab VMs).

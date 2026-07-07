@@ -19,15 +19,13 @@ flowchart TD
     IfaceDetect --> Menu["show_menu / read choice"]
 
     Menu -->|1| ARP["arp_monitor()"]
-    Menu -->|2| DHCP["dhcp_monitor()"]
-    Menu -->|3| DNS["dns_monitor()"]
-    Menu -->|4| Cross["dns_crosscheck()"]
-    Menu -->|5| All["run_all()<br/>(ARP, then DHCP, then DNS)"]
+    Menu -->|2| ICMP["icmp_redirect_monitor()"]
+    Menu -->|3| Cross["dns_crosscheck()"]
+    Menu -->|4| All["run_all()<br/>(ARP, then ICMP Redirect, then DNS cross-check)"]
     Menu -->|0| Exit([Exit 0])
 
     ARP --> Menu
-    DHCP --> Menu
-    DNS --> Menu
+    ICMP --> Menu
     Cross --> Menu
     All --> Menu
 ```
@@ -408,101 +406,78 @@ summary so the user doesn't have to scroll back through the whole log.
 
 ---
 
-## Module 2: Rogue DHCP Server Monitor
+## Module 2: ICMP Redirect Monitor
 
 ```mermaid
 flowchart TD
-    A["Step 1: timeout duration tcpdump<br/>udp and (port 67 or port 68)<br/>-> tmp_capture"] --> B["Step 2: grep server-reply lines,<br/>awk strips '.67' -> tmp_servers<br/>(one server IP per line seen)"]
-    B --> C["sort -u tmp_servers -> distinct server IP count"]
+    A["Step 1: timeout duration tcpdump<br/>icmp -> tmp_capture"] --> B["Step 2: grep 'ICMP redirect' lines<br/>-> tmp_redirects"]
+    B --> C["wc -l tmp_redirects -> count"]
     C --> D{count}
-    D -- "0" --> E["log_info No DHCP traffic observed"]
-    D -- "1" --> F["log_info Single DHCP server (normal)"]
-    D -- ">1" --> G["log_alert ROGUE DHCP SUSPECTED<br/>list every distinct server IP"]
+    D -- "0" --> E["log_info No ICMP redirect traffic observed"]
+    D -- ">0" --> F["log_alert ICMP REDIRECT SPOOF SUSPECTED<br/>print every redirect line seen"]
 ```
 
 ```bash
-dhcp_monitor() {
+icmp_redirect_monitor() {
     local iface="$1" duration="$2"
     require_root
     check_deps tcpdump awk grep sort timeout
 
-    log_info "DHCP monitor started on '$iface' for ${duration}s"
+    log_info "ICMP Redirect monitor started on '$iface' for ${duration}s"
 
-    local tmp_capture tmp_servers
+    local tmp_capture tmp_redirects
     tmp_capture="$(mktemp)"
-    tmp_servers="$(mktemp)"
+    tmp_redirects="$(mktemp)"
 
-    timeout "$duration" tcpdump -l -n -i "$iface" udp and \(port 67 or port 68\) \
+    timeout "$duration" tcpdump -l -n -i "$iface" icmp \
         > "$tmp_capture" 2>/dev/null
 ```
-Same capture pattern as Module 1, but the filter is
-`udp and (port 67 or port 68)` — DHCP's client/server ports. The
-parentheses are escaped (`\(` `\)`) so Bash doesn't try to treat them as
-its own shell-grouping syntax; they get passed through literally to
-`tcpdump`, which understands them as a filter-expression grouping.
+Same capture pattern as Module 1, but the filter is simply `icmp` — every
+ICMP packet on the interface (echo requests/replies, unreachable messages,
+redirects, etc.) gets captured; filtering down to just redirects happens
+in the next step.
 
 ```bash
-    grep -E "\.67 > .*BOOTP/DHCP, Reply" "$tmp_capture" \
-        | awk '{sub(/\.67$/, "", $2); print $2}' > "$tmp_servers"
+    grep "ICMP redirect" "$tmp_capture" > "$tmp_redirects"
 ```
-A DHCP server reply line looks like:
+A forged ICMP Redirect line from `tcpdump` looks like:
 ```
-IP 192.168.56.1.67 > 192.168.56.255.68: BOOTP/DHCP, Reply, length 300
+IP 192.168.56.1 > 192.168.56.10: ICMP redirect 192.168.56.10 to host 192.168.56.99, length 36
 ```
-- `grep -E "\.67 > .*BOOTP/DHCP, Reply"` — `-E` turns on "extended" grep
-  patterns; this keeps only lines where a `.67` (DHCP server) port is
-  sending to some destination, and the packet is a `BOOTP/DHCP, Reply`.
-  (Requests from clients use port 68 as their source and would be
-  filtered out here — we only want to know who's acting as a *server*.)
-- `awk '{sub(/\.67$/, "", $2); print $2}'` — field 2 of that line is
-  `"192.168.56.1.67"` (the server's IP with its port number stuck on the
-  end). `sub(/\.67$/, "", $2)` finds the literal text `.67` at the *end*
-  (`$` anchors it) of field 2 and removes it, leaving just the IP, which
-  is then printed — one server IP per matching line, into `$tmp_servers`.
+Unlike the ARP/DHCP modules, this doesn't need `awk` field-extraction —
+the string `"ICMP redirect"` only ever appears in `tcpdump`'s output for
+ICMP type 5 (Redirect) packets, so a plain `grep` is enough to isolate
+them.
 
 ```bash
-    local unique_servers count
-    unique_servers="$(sort -u "$tmp_servers")"
-    count=$(echo "$unique_servers" | grep -c .)
+    local count
+    count=$(wc -l < "$tmp_redirects")
 
     if [[ "$count" -eq 0 ]]; then
-        log_info "No DHCP server traffic observed in this window."
-    elif [[ "$count" -eq 1 ]]; then
-        log_info "Single DHCP server observed: $unique_servers (normal)"
+        log_info "No ICMP redirect traffic observed in this window."
     else
-        log_alert "ROGUE DHCP SUSPECTED: ${count} distinct DHCP servers responded:"
-        echo "$unique_servers" | while read -r s; do log_alert "   - $s"; done
+        log_alert "ICMP REDIRECT SPOOF SUSPECTED: ${count} redirect message(s) seen:"
+        while read -r line; do log_alert "   - $line"; done < "$tmp_redirects"
     fi
 
-    rm -f "$tmp_capture" "$tmp_servers"
+    rm -f "$tmp_capture" "$tmp_redirects"
 }
 ```
-`sort -u` collapses the (possibly repeated) recorded server IPs down to
-the distinct set; `grep -c .` counts how many non-empty lines that is —
-i.e., how many *different* DHCP servers answered. The decision itself is
-straightforward: a healthy network has exactly one authoritative DHCP
-server, so **zero is just quiet**, **one is normal**, and **more than one
-answering on the same segment is the rogue-DHCP signature** — either a
-misconfiguration or an attacker running a fake server to hand out a
-malicious gateway/DNS address. The final loop just prints each offending
-server IP on its own alert line.
+`wc -l` just counts how many redirect lines were captured. The decision
+here is simpler than the DHCP-count logic it replaced: on a small flat lab
+network, a legitimate host has no reason to ever receive an ICMP Redirect
+(there's only one gateway and no alternate routes to suggest), so **zero is
+normal** and **any redirect at all is treated as suspicious** — no need to
+count distinct sources or compare against a baseline. The final loop just
+prints each captured redirect line as its own alert.
 
 ---
 
-## Module 3: DNS Spoof Monitor
+## Module 3: DNS Spoof Detector (Active Cross-Check)
 
 ```mermaid
 flowchart TD
-    subgraph Passive["dns_monitor() -- passive"]
-        A["Step 1: timeout duration tcpdump<br/>udp port 53 -> tmp_capture"] --> B["Step 2: grep DNS response + A-record lines,<br/>awk extracts txn-id, server, answer, domain<br/>-> tmp_fields"]
-        B --> C["awk builds 'txn server:answer' pairs,<br/>sort -u -> tmp_pairs"]
-        C --> D["cut+sort+uniq -c: count how many<br/>distinct server:answer combos<br/>each txn-id has"]
-        D --> E{"Any txn-id with<br/>>1 combo?"}
-        E -- Yes --> F["log_alert DNS SPOOF SUSPECTED<br/>show every combo seen for that txn-id"]
-        E -- No --> G["No action"]
-    end
-
-    subgraph Active["dns_crosscheck(domain) -- active"]
+    subgraph Active["dns_crosscheck(domain)"]
         X["dig domain via system resolver"] --> Z{"Both<br/>resolved?"}
         Y["dig domain via TRUSTED_DNS (1.1.1.1)"] --> Z
         Z -- No --> ZE["log_error could not resolve"]
@@ -512,96 +487,18 @@ flowchart TD
     end
 ```
 
-```bash
-dns_monitor() {
-    local iface="$1" duration="$2"
-    require_root
-    check_deps tcpdump awk grep sort cut timeout
-
-    log_info "DNS monitor started on '$iface' for ${duration}s (passive mode)"
-
-    local tmp_capture tmp_fields tmp_pairs tmp_conflicts
-    tmp_capture="$(mktemp)"
-    tmp_fields="$(mktemp)"
-    tmp_pairs="$(mktemp)"
-    tmp_conflicts="$(mktemp)"
-
-    timeout "$duration" tcpdump -l -n -i "$iface" udp port 53 > "$tmp_capture" 2>/dev/null
-```
-Same capture pattern again, this time for all UDP port 53 (DNS) traffic —
-both queries and responses.
-
-```bash
-    grep -E "\.53 > " "$tmp_capture" | grep " A " \
-        | awk '{sub(/\.53$/, "", $3); print $6, $3, $10, $8}' > "$tmp_fields"
-```
-A DNS response line looks like:
-```
-IP 192.168.56.1.53 > 192.168.56.10.54321: 51234 1/0/0 example.com. A 93.184.216.34 (60)
-```
-Splitting on spaces:
-`$1`="IP" `$2`=timestamp-ish/IP-part... actually here `$1`="IP"
-`$2`="192.168.56.1.53" `$3`... — to keep this simple: the two `grep`
-filters first narrow it down to actual DNS *responses* (`.53 >` means the
-packet's *source* port is 53, i.e. a server answering) that contain an
-`A` record answer. Then `awk` pulls out four specific fields by position:
-- `$3` — the responding server's address+port (`sub` strips the trailing
-  `.53` off, leaving just the server IP).
-- `$6` — the DNS transaction ID (e.g. `51234`) — the number a DNS client
-  uses to match a response back to its original question.
-- `$10` — the resolved IP address (the actual answer).
-- `$8` — the domain name that was queried.
-
-The result, one line per DNS response, is
-`"<txn-id> <server-ip> <answer-ip> <domain>"` saved into `$tmp_fields`.
-
-```bash
-    awk '{print $1, $2":"$3}' "$tmp_fields" | sort -u > "$tmp_pairs"
-```
-Reduces each line down to just `"<txn-id> <server-ip>:<answer-ip>"`, then
-`sort -u` removes exact duplicates. What's left is: for every transaction
-ID, every *distinct* (server, answer) combination that responded to it.
-
-```bash
-    cut -d' ' -f1 "$tmp_pairs" | sort | uniq -c \
-        | awk '$1 > 1 {print $2}' > "$tmp_conflicts"
-```
-The same "sort, then count duplicates" trick as the ARP flapping check:
-- `cut -d' ' -f1` — keep only the first field (the transaction ID) from
-  each line.
-- `sort | uniq -c` — count how many times each transaction ID appears.
-- `awk '$1 > 1 {print $2}'` — if a transaction ID's count is more than 1,
-  that means **more than one distinct (server, answer) combination**
-  responded to the exact same query — i.e., two different DNS servers (or
-  one real, one forged) both answered, and they disagreed. Print just that
-  transaction ID into `$tmp_conflicts`. This is the DNS-spoofing
-  race-condition signature: a legitimate answer and an attacker's forged
-  answer both racing to reach the victim first (how tools like `dnsspoof`
-  work).
-
-```bash
-    while read -r txn; do
-        local domain
-        domain="$(awk -v t="$txn" '$1 == t {print $4; exit}' "$tmp_fields")"
-        log_alert "DNS SPOOF SUSPECTED: conflicting answers for txn-id $txn ($domain)"
-        grep "^${txn} " "$tmp_pairs" | while read -r _ answer; do
-            log_alert "   seen: $answer"
-        done
-    done < "$tmp_conflicts"
-
-    rm -f "$tmp_capture" "$tmp_fields" "$tmp_pairs" "$tmp_conflicts"
-    log_info "DNS passive monitor finished."
-}
-```
-For each conflicting transaction ID: look back into `$tmp_fields` for the
-domain name that was queried (`awk -v t="$txn" '$1 == t {print $4; exit}'`
-— `-v t="$txn"` passes the Bash variable into awk as `t`, then it finds the
-first matching row and prints the domain field), then print an alert
-listing every distinct `server:answer` combination that was seen for that
-transaction ID, using `grep "^${txn} " "$tmp_pairs"` to find them and a
-`while read -r _ answer` loop to print just the combo part (the `_` is a
-throwaway variable name for the transaction-id column we don't need again
-here).
+Unlike the ARP and ICMP Redirect modules, this one doesn't sniff live
+traffic with `tcpdump` at all — it's an **active** check rather than a
+**passive** one. An earlier version of this module tried to passively
+detect DNS spoofing by watching for two conflicting answers to the same
+transaction ID (the classic `dnsspoof`/race-condition signature), but that
+requires the attacker to be fully positioned as a bidirectional
+man-in-the-middle so both the real and forged replies actually transit the
+monitored interface. In practice that depends on ARP-spoofing the network's
+gateway, which — especially against a virtual/NAT gateway in a VM lab
+rather than a real router — may simply not cooperate. This module sidesteps
+that requirement entirely by not needing to observe an attack in progress
+at all.
 
 ```bash
 dns_crosscheck() {
@@ -653,38 +550,37 @@ a red flag for DNS cache poisoning or a hijacked local resolver.
 sequenceDiagram
     participant Main as run_all()
     participant ARP as arp_monitor()
-    participant DHCP as dhcp_monitor()
-    participant DNS as dns_monitor()
+    participant ICMP as icmp_redirect_monitor()
+    participant DNS as dns_crosscheck()
 
     Main->>ARP: call, wait for it to finish (duration seconds)
     ARP-->>Main: returns
-    Main->>DHCP: call, wait for it to finish (duration seconds)
-    DHCP-->>Main: returns
-    Main->>DNS: call, wait for it to finish (duration seconds)
+    Main->>ICMP: call, wait for it to finish (duration seconds)
+    ICMP-->>Main: returns
+    Main->>DNS: call with domain (no duration -- it's a one-shot lookup)
     DNS-->>Main: returns
     Main-->>Main: log_info "All monitors finished"
 ```
 
 ```bash
 run_all() {
-    local iface="$1" duration="$2"
+    local iface="$1" duration="$2" domain="$3"
     require_root
-    log_info "Running ARP, then DHCP, then DNS monitor, ${duration}s each ..."
+    log_info "Running ARP, then ICMP Redirect, then DNS cross-check ..."
 
     arp_monitor "$iface" "$duration"
-    dhcp_monitor "$iface" "$duration"
-    dns_monitor "$iface" "$duration"
+    icmp_redirect_monitor "$iface" "$duration"
+    dns_crosscheck "$domain" || true
 
     log_info "All monitors finished. Full report: $REPORT"
 }
 ```
-This is just three ordinary function calls, one after the other — no
-background jobs, no `&`, no `wait`. Each call blocks until that monitor's
-own `timeout $duration` window ends before moving to the next one, so a
-"run everything" pass takes roughly `3 × duration` seconds total. This is
-simpler to trace through than running all three in parallel (which would
-need background processes and signal handling), at the cost of taking
-three times as long.
+Three ordinary function calls, one after the other — no background jobs,
+no `&`, no `wait`. The first two block for the full `timeout $duration`
+capture window each; `dns_crosscheck` is different — it's a one-shot
+active lookup (no capture window), so it returns almost immediately. Its
+`|| true` guard means a failed lookup (`return 1`) doesn't trip `set -e`
+and abort the rest of `run_all`.
 
 ---
 
@@ -712,7 +608,7 @@ capture the result: `dur="$(prompt_duration)"`.
 
 ```bash
 main() {
-    check_deps tcpdump dig ip awk grep sort cut timeout
+    check_deps tcpdump dig ip awk grep sort timeout
 
     local iface
     iface="$(detect_iface)"
@@ -731,10 +627,9 @@ before trusting it anywhere else.
         read -rp "Choose an option: " choice
         case "$choice" in
             1) dur="$(prompt_duration)"; arp_monitor "$iface" "$dur" ;;
-            2) dur="$(prompt_duration)"; dhcp_monitor "$iface" "$dur" ;;
-            3) dur="$(prompt_duration)"; dns_monitor "$iface" "$dur" ;;
-            4) read -rp "..." domain; dns_crosscheck "$domain" || true ;;
-            5) dur="$(prompt_duration)"; run_all "$iface" "$dur" ;;
+            2) dur="$(prompt_duration)"; icmp_redirect_monitor "$iface" "$dur" ;;
+            3) read -rp "..." domain; dns_crosscheck "$domain" || true ;;
+            4) dur="$(prompt_duration)"; read -rp "..." domain; run_all "$iface" "$dur" "$domain" ;;
             0) log_info "Exiting. Report saved to $REPORT"; exit 0 ;;
             *) log_error "Invalid option: $choice" ;;
         esac
@@ -746,7 +641,7 @@ main "$@"
 An infinite loop (`while true`) re-shows the menu after every action, so
 you can run multiple monitors in one session without restarting the
 script. `case`/`esac` is the required case-statement construct, dispatching
-on the user's numeric choice. Option `4` has `|| true` after it, so a
+on the user's numeric choice. Option `3` has `|| true` after it, so a
 failed DNS lookup (which makes `dns_crosscheck` `return 1`) doesn't trip
 `set -e` and kill the whole menu loop — every other option is allowed to
 propagate errors normally, since those functions already handle their own

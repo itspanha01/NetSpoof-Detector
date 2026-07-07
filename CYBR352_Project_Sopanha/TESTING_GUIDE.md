@@ -17,19 +17,17 @@ graph LR
         KALI["Kali Linux<br/>(runs netspoof_detector.sh<br/>+ attack tools)"]
         META["Metasploitable2<br/>(victim)"]
         GW["Network Gateway<br/>(virtual router / host adapter)"]
-        ROGUE["Optional 3rd VM<br/>(rogue DHCP server)"]
     end
 
-    KALI <-- "ARP / DHCP / DNS traffic" --> GW
-    META <-- "ARP / DHCP / DNS traffic" --> GW
-    ROGUE -. "unauthorized DHCP offers" .-> META
-    KALI == "attack traffic\n(arpspoof / dnsspoof)" ==> META
+    KALI <-- "ARP / ICMP / DNS traffic" --> GW
+    META <-- "ARP / ICMP / DNS traffic" --> GW
+    KALI == "attack traffic\n(arpspoof / hping3 / dnsspoof)" ==> META
 ```
 
-Both VMs (and the optional rogue-DHCP VM) must be on the **same virtual
-network segment** — a VirtualBox Host-Only Network or a VMware
-Host-Only/Internal network. Broadcast-based attacks (ARP, DHCP) don't cross
-routed/NAT boundaries, so this step matters more than anything else.
+Both VMs must be on the **same virtual network segment** — a VirtualBox
+Host-Only Network or a VMware Host-Only/Internal network (or the same
+VMnet8/NAT segment). Broadcast-based attacks (ARP) don't cross routed/NAT
+boundaries, so this step matters more than anything else.
 
 ---
 
@@ -38,7 +36,7 @@ routed/NAT boundaries, so this step matters more than anything else.
 ```bash
 # On Kali:
 sudo apt update
-sudo apt install tcpdump dnsutils dsniff ettercap-text-only iproute2
+sudo apt install tcpdump dnsutils dsniff ettercap-text-only hping3 iproute2
 chmod +x netspoof_detector.sh
 
 # Confirm connectivity and note your values:
@@ -137,113 +135,113 @@ should then flag flapping on **both** IPs.
 
 ---
 
-## 5. Test B — Rogue DHCP Server Detection
+## 5. Test B — ICMP Redirect Spoofing Detection
+
+**What's actually going on:** ICMP Redirects are a legitimate control
+message a *router* can send a host to say "there's a more direct route to
+this destination through a different gateway — use that one instead."
+Ordinary hosts never send them, and a small flat lab network essentially
+never generates one legitimately, since there's usually only a single
+gateway and no alternate routes to suggest. An attacker on the same segment
+can forge a redirect claiming to be the real gateway, telling a victim to
+send its traffic through the attacker's machine instead — a man-in-the-middle
+technique that works at the IP/routing layer rather than ARP's link layer.
+The detector doesn't try to validate whether a redirect is "legitimate" —
+on this kind of network, any redirect at all during the capture window is
+inherently suspicious, so it just flags every one it sees.
 
 ```mermaid
 sequenceDiagram
-    participant Detector as Kali Terminal A<br/>(detector)
-    participant RealDHCP as Real DHCP Server<br/>(gateway/router)
-    participant Rogue as 3rd VM<br/>(dnsmasq, unauthorized)
-    participant Client as Metasploitable2
+    participant Attacker as Kali Terminal B<br/>(hping3, forging redirect)
+    participant Victim as Metasploitable2
+    participant Detector as netspoof_detector.sh<br/>(option 2, sniffing the segment)
 
-    Detector->>Detector: sudo ./netspoof_detector.sh -> option 2, 30s
-    Client->>RealDHCP: DHCPDISCOVER (broadcast)
-    Client->>Rogue: DHCPDISCOVER (broadcast, same segment)
-    RealDHCP-->>Client: DHCPOFFER (legit gateway/DNS)
-    Rogue-->>Client: DHCPOFFER (malicious gateway/DNS)
-    Detector->>Detector: sees 2 distinct server IPs replying
-    Detector-->>Detector: [ALERT] ROGUE DHCP SUSPECTED
+    Attacker->>Victim: forged ICMP Redirect (type 5)<br/>"use me instead of the real gateway"
+    Note over Victim: Some hosts accept this and<br/>reroute traffic through the attacker
+    Detector->>Detector: captured the redirect during the window
+    Detector-->>Detector: [ALERT] ICMP REDIRECT SPOOF SUSPECTED
 ```
 
 **Steps:**
 
-1. Stand up a rogue DHCP server on a spare VM on the **same segment**:
-   ```bash
-   sudo apt install dnsmasq
-   sudo systemctl stop dnsmasq   # stop it running as a system service first
-   sudo dnsmasq -i eth0 --dhcp-range=192.168.56.150,192.168.56.180,12h \
-        --no-daemon --port=0
-   ```
-   Adjust the range to your lab's subnet, and to **not** overlap the real
-   DHCP server's pool.
-2. Terminal A (detector):
+1. Terminal A on Kali (detector):
    ```bash
    sudo ./netspoof_detector.sh
    # select interface, option 2, duration 30
    ```
-3. Trigger a DHCP request from Metasploitable2 (or any client) during the
-   window:
+2. Terminal B on Kali (attack), while Terminal A is still counting down —
+   forge a redirect that appears to come from the real gateway, aimed at
+   Metasploitable2:
    ```bash
-   sudo dhclient -r eth0 && sudo dhclient eth0
+   sudo hping3 --icmp --icmptype 5 -a <gateway_ip> -d 56 <metasploitable_ip>
    ```
-4. **Expected result:**
+3. **Expected result** in Terminal A:
    ```
-   [ALERT] ... ROGUE DHCP SUSPECTED: 2 distinct DHCP servers responded:
-   [ALERT] ...    - <real_dhcp_ip>
-   [ALERT] ...    - <rogue_dhcp_ip>
+   [ALERT] ... ICMP REDIRECT SPOOF SUSPECTED: 1 redirect message(s) seen:
+   [ALERT] ...    - <gateway_ip> > <metasploitable_ip>: ICMP redirect ...
    ```
-5. Stop the rogue `dnsmasq` (`Ctrl+C`) once done — leaving a rogue DHCP
-   server running on a shared lab network, even briefly, can disrupt other
-   VMs, so only run it for the duration of the test.
+4. Stop `hping3` (`Ctrl+C`) once you've confirmed the alert — no cleanup
+   needed since no server/daemon was left running, unlike a rogue DHCP setup.
 
 ---
 
-## 6. Test C — DNS Spoofing Detection
+## 6. Test C — DNS Spoofing Detection (Active Cross-Check)
 
-DNS spoofing normally requires the attacker to be positioned as a
-man-in-the-middle first (via ARP spoofing) so the victim's DNS queries
-actually transit the attacker's machine, where they can be intercepted and
-answered with a forged reply.
+**What's actually going on:** rather than trying to intercept and forge a
+live DNS reply (which needs full bidirectional MITM positioning — often
+unreliable against a virtual/NAT gateway that may not respond to ARP
+spoofing the way a real router would), this module verifies DNS answers a
+different way: it resolves the same domain through **two** resolvers — your
+system's configured resolver, and a known-trusted external one
+(`1.1.1.1`) — and compares the results. If they disagree, that's treated as
+evidence something on the path (a compromised resolver, a poisoned cache, a
+malicious DNS server) is tampering with answers. No attack tooling or
+victim machine is required at all — it can be run standalone on Kali.
 
 ```mermaid
 sequenceDiagram
-    participant Detector as Kali Terminal A<br/>(detector, dns_monitor)
-    participant Kali as Kali Terminal B<br/>(arpspoof + dnsspoof)
-    participant Victim as Metasploitable2
-    participant RealDNS as Real DNS Server
+    participant You as You (Kali)
+    participant Detector as netspoof_detector.sh<br/>(option 3, dns_crosscheck)
+    participant Local as System Resolver
+    participant Trusted as Trusted Resolver (1.1.1.1)
 
-    Kali->>Victim: ARP poison (traffic now routes through Kali)
-    Detector->>Detector: sudo ./netspoof_detector.sh -> option 3, 40s
-    Victim->>RealDNS: DNS query "example.com" (txn id 51234), via Kali
-    RealDNS-->>Victim: legit answer (via Kali, relayed)
-    Kali->>Victim: forged answer, SAME txn id 51234, different IP
-    Detector->>Detector: sees 2 different answers for txn id 51234
-    Detector-->>Detector: [ALERT] DNS SPOOF SUSPECTED
+    You->>Detector: sudo ./netspoof_detector.sh -> option 3, domain: example.com
+    Detector->>Local: dig example.com
+    Local-->>Detector: answer A
+    Detector->>Trusted: dig @1.1.1.1 example.com
+    Trusted-->>Detector: answer B
+    Detector->>Detector: compare A vs B
+    alt A != B
+        Detector-->>Detector: [ALERT] DNS MISMATCH
+    else A == B
+        Detector-->>Detector: [INFO] No mismatch
+    end
 ```
 
 **Steps:**
 
-1. Terminal A (detector):
+1. On Kali:
    ```bash
    sudo ./netspoof_detector.sh
-   # select interface, option 3, duration 40
+   # select interface, option 3, domain: example.com
    ```
-2. Terminal B — position yourself as MITM, then spoof DNS:
+2. **Expected result on a healthy network:**
+   ```
+   [INFO]  ... System resolver  -> 93.184.216.34,
+   [INFO]  ... Trusted resolver -> 93.184.216.34,
+   [INFO]  ... No mismatch. 'example.com' resolves consistently.
+   ```
+3. **To demonstrate an actual mismatch being caught**, temporarily point
+   Kali's own resolver at something that answers differently than
+   `1.1.1.1` for a given domain (e.g. a captive-portal/ad-blocking DNS, or
+   any resolver you control that returns a different IP for a test
+   domain), then re-run the same command:
    ```bash
-   sudo arpspoof -i eth0 -t <metasploitable_ip> <gateway_ip> &
-   sudo dnsspoof -i eth0
+   [ALERT] ... DNS MISMATCH for 'example.com': system resolver disagrees with trusted resolver.
    ```
-3. On Metasploitable2, trigger a DNS lookup during the window:
-   ```bash
-   nslookup example.com
-   ```
-4. **Expected result** in Terminal A:
-   ```
-   [ALERT] ... DNS SPOOF SUSPECTED: conflicting answers for txn-id 51234 (example.com.)
-   [ALERT] ...    first:  <real_dns_ip>:<real_resolved_ip>
-   [ALERT] ...    second: <kali_ip>:<forged_ip>
-   ```
-5. Clean up: `Ctrl+C` both `dnsspoof` and `arpspoof`, then flush ARP
-   caches on both VMs (`ip -s -s neigh flush all`) so the lab network
-   returns to a clean state.
-
-**Simpler standalone check (no MITM needed):** option `4` (DNS
-cross-check) just needs a domain name and demonstrates the *other*
-detection technique — comparing your system resolver's answer against a
-trusted external one:
-```bash
-sudo ./netspoof_detector.sh   # option 4, domain: example.com
-```
+4. Restore your normal resolver config afterward
+   (`/etc/resolv.conf` or however your system manages it) so Kali's DNS
+   goes back to resolving correctly for future tests.
 
 ---
 
@@ -257,7 +255,7 @@ happy path. Capture these for your README's "Example Output" section:
 | Run without root | `./netspoof_detector.sh` then pick option 1 | `[ERROR] This mode requires root...` and exit 1 |
 | Invalid interface | Enter `wlan9` (nonexistent) at the prompt | `[ERROR] Interface 'wlan9' does not exist.` and exit 1 |
 | Invalid duration | Enter `abc` or `2` at the duration prompt | `[ERROR] Duration must be a whole number of seconds, >= 5...` |
-| Invalid domain | Option 4, enter `not a domain` | `[ERROR] 'not a domain' does not look like a valid domain name.` |
+| Invalid domain | Option 3, enter `not a domain` | `[ERROR] 'not a domain' does not look like a valid domain name.` |
 | Missing dependency | `sudo mv /usr/bin/tcpdump /usr/bin/tcpdump.bak` then run the script | `[ERROR] Missing required tool(s): tcpdump` with an install hint (restore with `sudo mv /usr/bin/tcpdump.bak /usr/bin/tcpdump` after) |
 
 ---
@@ -270,8 +268,8 @@ flowchart TD
     B --> C{Baseline clean?<br/>No unexpected alerts}
     C -- No, investigate regex/tcpdump version --> B
     C -- Yes --> D[Test A: arpspoof -> expect ARP SPOOF alert]
-    D --> E[Test B: rogue dnsmasq -> expect ROGUE DHCP alert]
-    E --> F[Test C: arpspoof + dnsspoof -> expect DNS SPOOF alert]
+    D --> E[Test B: hping3 forged redirect -> expect ICMP REDIRECT alert]
+    E --> F[Test C: DNS cross-check -> expect mismatch alert with a bad resolver]
     F --> G[Run error-handling test cases]
     G --> H[Capture logs/screenshots for README Example Output]
     H --> I[shellcheck netspoof_detector.sh -> fix any warnings]
@@ -287,8 +285,7 @@ If any regex fails to match your actual `tcpdump` output, run the
 capture manually first to see the exact line format:
 ```bash
 sudo tcpdump -l -n -i eth0 arp
-sudo tcpdump -l -n -i eth0 udp and \(port 67 or port 68\)
-sudo tcpdump -l -n -i eth0 udp port 53
+sudo tcpdump -l -n -i eth0 icmp
 ```
 Paste a sample line back for a regex fix if it doesn't match what's
 documented in `CODE_EXPLANATION.md`.
