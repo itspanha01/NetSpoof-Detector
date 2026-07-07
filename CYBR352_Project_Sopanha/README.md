@@ -39,15 +39,46 @@ sudo apt install tcpdump dnsutils iproute2 shellcheck
 
 Packet capture requires **root**, so the monitoring modes must be run with `sudo`.
 
-## 3. Usage
+## 3. Step-by-Step Usage Tutorial
+
+This walks through actually running the tool for the first time, from a
+clean checkout to reading your first results.
+
+### Step 1 — Make it executable
 
 ```bash
 chmod +x netspoof_detector.sh
+```
+This only needs to be done once. If you skip it, you'll get a
+"Permission denied" error when trying to run it.
+
+### Step 2 — Launch it with `sudo`
+
+```bash
 sudo ./netspoof_detector.sh
 ```
+`sudo` is required because raw packet capture (via `tcpdump`) needs root
+privileges. If you forget `sudo`, the tool will detect this itself and
+print a clear error rather than failing silently:
+```
+[ERROR] ... This mode requires root (raw packet capture). Re-run with sudo.
+```
 
-You'll be prompted for a network interface (auto-detected default shown),
-then presented with a menu:
+### Step 3 — Confirm your network interface
+
+On startup, it auto-detects your default network interface and shows it
+as a suggestion:
+```
+Network interface to monitor [default eth0]: 
+```
+Just press **Enter** to accept the default, or type a different interface
+name (e.g. `wlan0`) if you want to monitor a different one. If you type an
+interface that doesn't exist, it'll tell you immediately:
+```
+[ERROR] ... Interface 'wlan9' does not exist.
+```
+
+### Step 4 — Read the menu and pick a module
 
 ```
 ================================================
@@ -59,12 +90,75 @@ then presented with a menu:
  [4] Run ALL monitors together
  [0] Exit
 ================================================
+Choose an option:
 ```
+Type the number of what you want to run and press Enter. Here's what
+happens with each:
 
-Each monitor mode asks for a duration in seconds (default 30). All output is
-logged to `logs/report_<timestamp>.log`; the ARP module additionally persists
-learned IP→MAC bindings in `logs/arp_bindings.db` between runs so it can
-detect changes against a previously-seen baseline.
+**Option 1 — ARP Spoof Monitor**
+```
+Monitoring duration in seconds [default 30]: 
+```
+Press Enter to accept 30 seconds, or type your own number (minimum 5).
+The tool then silently captures ARP traffic on your chosen interface for
+that many seconds, printing `[INFO]` lines as it learns IP→MAC bindings,
+and `[ALERT]` lines if any binding changes unexpectedly. When the timer
+ends, it prints a one-line summary and returns you to the menu.
+
+**Option 2 — ICMP Redirect Monitor**
+Same duration prompt as above. Captures ICMP traffic for that window and
+alerts if any ICMP Redirect message is seen (which should never happen on
+a normal network).
+
+**Option 3 — DNS Cross-Check**
+```
+Domain to check (e.g. example.com): 
+```
+Type any domain name. This one is instant — no waiting window — it
+immediately resolves the domain via your system's DNS resolver and via a
+trusted external resolver (`1.1.1.1`), then tells you if they agree or
+not.
+
+**Option 4 — Run ALL monitors together**
+Asks for a duration, then a domain, then runs ARP, ICMP Redirect, and DNS
+Cross-Check back-to-back automatically — useful if you want a single
+combined report instead of running each module separately.
+
+**Option 0 — Exit**
+Cleanly exits and tells you where your full log file was saved.
+
+### Step 5 — Read the results
+
+Every module prints results directly to your terminal as it runs, using
+two prefixes:
+- `[INFO]` — normal activity, nothing suspicious.
+- `[ALERT]` — something matched an attack signature.
+
+Everything is also saved (in plain text, colors stripped) to a timestamped
+file:
+```
+logs/report_<timestamp>.log
+```
+so you can review it later or attach it to a report.
+
+### Step 6 — Run it again
+
+After any module finishes, you're returned to the menu automatically — you
+can run another module, or the same one again, without restarting the
+script. Only choosing `[0]` or pressing `Ctrl+C` will actually exit.
+
+---
+
+### Quick Reference
+
+| You want to... | Do this |
+|---|---|
+| Watch for ARP spoofing | Menu option `1`, pick a duration |
+| Watch for ICMP redirect spoofing | Menu option `2`, pick a duration |
+| Check if a domain's DNS is being tampered with | Menu option `3`, type a domain |
+| Run everything at once | Menu option `4` |
+| See past results | `cat logs/report_<timestamp>.log` |
+| Stop the tool | Menu option `0`, or `Ctrl+C` |
 
 ## 4. Example Output
 
