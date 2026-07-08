@@ -1,0 +1,4 @@
+[INFO]  11:11:10 Cross-checking 'google.com' against system resolver vs. trusted resolver (1.1.1.1)
+[INFO]  11:11:11 System resolver  -> 142.250.198.142,
+[INFO]  11:11:11 Trusted resolver -> 142.250.198.206,
+[ALERT] 11:11:11 DNS MISMATCH for 'google.com': system resolver disagrees with trusted resolver.

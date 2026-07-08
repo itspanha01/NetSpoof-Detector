@@ -1,0 +1,4 @@
+[INFO]  23:49:57 Cross-checking 'example.com' against system resolver vs. trusted resolver (1.1.1.1)
+[INFO]  23:49:57 System resolver  -> 6.6.6.6,
+[INFO]  23:49:57 Trusted resolver -> 104.20.23.154,172.66.147.243,
+[ALERT] 23:49:57 DNS MISMATCH for 'example.com': system resolver disagrees with trusted resolver.

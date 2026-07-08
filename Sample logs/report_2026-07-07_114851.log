@@ -1,0 +1,9 @@
+[INFO]  11:49:00 Cross-checking 'google.com' against system resolver vs. trusted resolver (1.1.1.1)
+[INFO]  11:49:00 System resolver  -> 142.250.198.142,
+[INFO]  11:49:00 Trusted resolver -> 142.250.199.78,
+[ALERT] 11:49:00 DNS MISMATCH for 'google.com': system resolver disagrees with trusted resolver.
+[INFO]  11:49:49 Cross-checking 'example.com' against system resolver vs. trusted resolver (1.1.1.1)
+[INFO]  11:49:49 System resolver  -> 6.6.6.6,
+[INFO]  11:49:49 Trusted resolver -> 104.20.23.154,172.66.147.243,
+[ALERT] 11:49:49 DNS MISMATCH for 'example.com': system resolver disagrees with trusted resolver.
+[INFO]  11:52:00 Exiting. Report saved to /home/kali/CYBR352/Final Project/Script1/Bash-Scripting/CYBR352_Project_Sopanha/logs/report_2026-07-07_114851.log

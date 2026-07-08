@@ -1,27 +1,74 @@
-# CYBR 352 — Network Spoofing Detector
+# CYBR 352 - Final Project
+
+## Team Memebers: 
+- Thai Sopanha
+- Tith Thearaseth
+-  Hor Thailong
 
 ## 1. Overview
 
 `netspoof_detector.sh` is a Bash tool that passively monitors a local network
 segment for the three most common spoofing/MITM attacks:
 
-- **ARP Spoofing** — detects when an IP address's MAC binding changes
-  ("MAC flapping"), the classic signature of tools like `arpspoof`/`ettercap`.
-- **ICMP Redirect Spoofing** — detects forged ICMP Redirect messages, which
+- **ARP Spoofing**: detects when an IP address's MAC binding changes (MAC flapping).
+- **ICMP Redirect Spoofing**: detects forged ICMP Redirect messages, which
   legitimate flat lab networks essentially never generate, and which an
   attacker can use to reroute a victim's traffic through a machine they
   control.
-- **DNS Spoofing** — actively cross-checks a resolved domain against a
+- **DNS Spoofing**: actively cross-checks a resolved domain against a
   trusted external resolver and flags a mismatch.
 
-Team: _\<your name(s) / student ID(s) here>_
-Topic: Cybersecurity-related task — Network Spoofing Detection (custom topic,
-not from the example list).
+### Architecture / Flow Diagram
 
-This project also includes a full offensive attack-chain narrative —
-reconnaissance, Metasploit exploitation of Metasploitable2, post-exploitation,
-then a network-layer MITM pivot that this detector catches — documented in
-[`EXPLOITATION_GUIDE.md`](./EXPLOITATION_GUIDE.md).
+```mermaid
+flowchart TD
+    Start([Start script]) --> Root{Running as root?}
+    Root -- No --> ErrRoot[ERROR: re-run with sudo] --> Exit1([Exit 1])
+    Root -- Yes --> Deps{Deps installed?<br/>tcpdump, dig, ip, awk, grep, sort, timeout}
+    Deps -- Missing --> ErrDeps[ERROR: install missing tools] --> Exit1
+    Deps -- OK --> Iface[Detect / confirm network interface]
+    Iface --> Menu[[Show Menu]]
+
+    Menu --> Opt1[1. ARP Spoof Monitor]
+    Menu --> Opt2[2. ICMP Redirect Monitor]
+    Menu --> Opt3[3. DNS Cross-Check]
+    Menu --> Opt4[4. Run ALL monitors]
+    Menu --> Opt0[0. Exit]
+
+    Opt1 --> ARPCap[tcpdump captures ARP traffic for N seconds]
+    ARPCap --> ARPParse[Parse IP -> MAC pairs]
+    ARPParse --> ARPCompare{Binding changed vs.<br/>logs/arp_bindings.db?}
+    ARPCompare -- Yes --> ARPAlert[ALERT: ARP spoof / MAC flapping]
+    ARPCompare -- No --> ARPInfo[INFO: binding learned / unchanged]
+    ARPAlert --> Menu
+    ARPInfo --> Menu
+
+    Opt2 --> ICMPCap[tcpdump captures ICMP traffic for N seconds]
+    ICMPCap --> ICMPCheck{ICMP Redirect<br/>type 5 seen?}
+    ICMPCheck -- Yes --> ICMPAlert[ALERT: ICMP redirect spoof suspected]
+    ICMPCheck -- No --> ICMPInfo[INFO: no redirect traffic]
+    ICMPAlert --> Menu
+    ICMPInfo --> Menu
+
+    Opt3 --> DNSQuery[Resolve domain via system resolver<br/>AND via trusted resolver 1.1.1.1]
+    DNSQuery --> DNSCompare{Answers match?}
+    DNSCompare -- No --> DNSAlert[ALERT: DNS mismatch]
+    DNSCompare -- Yes --> DNSInfo[INFO: resolves consistently]
+    DNSAlert --> Menu
+    DNSInfo --> Menu
+
+    Opt4 --> ARPCap
+    Opt4 -.-> ICMPCap
+    Opt4 -.-> DNSQuery
+    Opt4 --> Report[Consolidated report written to logs/report_*.log]
+    Report --> Menu
+
+    Opt0 --> SaveLog[Print path to saved report log]
+    SaveLog --> Exit0([Exit 0])
+```
+
+Every `[ALERT]`/`[INFO]` line shown above is written both to the terminal
+and to the timestamped `logs/report_<timestamp>.log` file.
 
 ## 2. Dependencies
 
@@ -32,10 +79,10 @@ sudo apt update
 sudo apt install tcpdump dnsutils iproute2 shellcheck
 ```
 
-- `tcpdump` — raw packet capture (ARP/ICMP/DNS monitors)
-- `dig` (from `dnsutils`) — active DNS cross-check
-- `ip` (from `iproute2`) — interface auto-detection/validation
-- `shellcheck` — static analysis (dev-time only)
+- `tcpdump`: raw packet capture (ARP/ICMP/DNS monitors)
+- `dig`: active DNS cross-check
+- `ip`: interface auto-detection/validation
+- `shellcheck`: static analysis (dev-time only)
 
 Packet capture requires **root**, so the monitoring modes must be run with `sudo`.
 
@@ -44,7 +91,7 @@ Packet capture requires **root**, so the monitoring modes must be run with `sudo
 This walks through actually running the tool for the first time, from a
 clean checkout to reading your first results.
 
-### Step 1 — Make it executable
+### Step 1: Make it executable
 
 ```bash
 chmod +x netspoof_detector.sh
@@ -52,7 +99,7 @@ chmod +x netspoof_detector.sh
 This only needs to be done once. If you skip it, you'll get a
 "Permission denied" error when trying to run it.
 
-### Step 2 — Launch it with `sudo`
+### Step 2: Launch it with `sudo`
 
 ```bash
 sudo ./netspoof_detector.sh
@@ -64,7 +111,7 @@ print a clear error rather than failing silently:
 [ERROR] ... This mode requires root (raw packet capture). Re-run with sudo.
 ```
 
-### Step 3 — Confirm your network interface
+### Step 3: Confirm your network interface
 
 On startup, it auto-detects your default network interface and shows it
 as a suggestion:
@@ -78,7 +125,7 @@ interface that doesn't exist, it'll tell you immediately:
 [ERROR] ... Interface 'wlan9' does not exist.
 ```
 
-### Step 4 — Read the menu and pick a module
+### Step 4: Read the menu and pick a module
 
 ```
 ================================================
@@ -97,15 +144,14 @@ example follows for each option below.
 
 ---
 
-#### Option 1 — Start ARP Spoof Monitor
+#### Option 1 
 
-**What you type:**
+**Start ARP Spoof Monitor**
 ```
 Choose an option: 1
 Monitoring duration in seconds [default 30]: 30
 ```
-(Press Enter alone to accept the default 30 seconds, or type your own
-number — minimum 5 seconds.)
+(Press Enter alone to accept the default 30 seconds, or type your own number minimum 5 seconds.)
 
 **What happens:** the tool silently captures ARP traffic on your chosen
 interface for 30 seconds. Every IP→MAC pairing it observes gets checked
@@ -128,9 +174,9 @@ When the timer ends, you're returned to the main menu automatically.
 
 ---
 
-#### Option 2 — Start ICMP Redirect Monitor
+#### Option 2
 
-**What you type:**
+**Start ICMP Redirect Monitor**
 ```
 Choose an option: 2
 Monitoring duration in seconds [default 30]: 30
@@ -139,10 +185,10 @@ Same duration prompt as option 1.
 
 **What happens:** captures all ICMP traffic on your interface for the
 chosen window and checks every packet for an ICMP Redirect message (type
-5) — a message type that should essentially never appear on a normal flat
+5). A message type that should essentially never appear on a normal flat
 network.
 
-**What you'll see (nothing suspicious happening):**
+**Nothing suspicious happening:**
 ```
 [INFO]  14:30:01 ICMP Redirect monitor started on 'eth0' for 30s
 [INFO]  14:30:31 No ICMP redirect traffic observed in this window.
@@ -156,19 +202,18 @@ When the timer ends, you're returned to the main menu automatically.
 
 ---
 
-#### Option 3 — DNS Cross-Check a Domain
+#### Option 3
 
-**What you type:**
+**DNS Cross-Check a Domain**
 ```
 Choose an option: 3
 Domain to check (e.g. example.com): example.com
 ```
-No waiting window — this one runs instantly.
+Ther are now waiting window this because this one runs instantly.
 
-**What happens:** the tool resolves your domain twice — once using
+**What happens:** the tool resolves your domain twice. Once using
 whatever DNS server your system is currently configured to use, and once
-by explicitly querying a trusted external resolver (`1.1.1.1`) — then
-compares the two answers.
+by explicitly querying a trusted external resolver (`1.1.1.1`). Afterwards, it compares the two answers.
 
 **What you'll see (resolver is trustworthy, answers agree):**
 ```
@@ -181,18 +226,17 @@ compares the two answers.
 ```
 [ALERT] 11:49:49 DNS MISMATCH for 'example.com': system resolver disagrees with trusted resolver.
 ```
-**Note:** some real-world domains (Google, Cloudflare, etc.) legitimately
-return different IPs to different resolvers due to CDN load-balancing —
-that's not an attack, just normal behavior for those domains. This module
-is most reliable against domains with a single stable IP.
+**Note:**
 
-You're returned to the main menu automatically.
+some real-world domains (Google, Cloudflare, etc.) legitimately
+return different IPs to different resolvers due to CDN load-balancing. This module
+is most reliable against domains with a single stable IP.
 
 ---
 
-#### Option 4 — Run ALL monitors, one after another
+#### Option 4
 
-**What you type:**
+**Run ALL monitors, one after another**
 ```
 Choose an option: 4
 Monitoring duration in seconds [default 30]: 30
@@ -202,12 +246,10 @@ It asks for both a duration (used for the ARP and ICMP modules) and a
 domain (used for the DNS cross-check at the end).
 
 **What happens:** runs ARP monitor for the full duration, then ICMP
-Redirect monitor for the full duration, then the DNS cross-check — all
-automatically, one after another, with a single combined summary at the
-end. This takes roughly `2 × duration` seconds plus a moment for the DNS
-check.
+Redirect monitor for the full duration, then the DNS cross-check. This all will happen automatically, one after another, with a single combined summary at the
+end. This takes roughly `2 × duration` seconds plus a moment for the DNS check.
 
-**What you'll see:**
+**What really happens:**
 ```
 [INFO]  15:00:00 Running ARP, then ICMP Redirect, then DNS cross-check ...
 [INFO]  15:00:00 ARP monitor started on 'eth0' for 30s (baseline: 2 known bindings)
@@ -225,9 +267,9 @@ the same combined run.
 
 ---
 
-#### Option 0 — Exit
+#### Option 0
 
-**What you type:**
+**Exit**
 ```
 Choose an option: 0
 ```
@@ -238,7 +280,7 @@ Choose an option: 0
 Cleanly exits and tells you exactly where your full session's log file
 was saved, so you know what to open/attach afterward.
 
-### Step 5 — Read the results
+### Step 5: Read the results
 
 Every module prints results directly to your terminal as it runs, using
 two prefixes:
@@ -252,24 +294,11 @@ logs/report_<timestamp>.log
 ```
 so you can review it later or attach it to a report.
 
-### Step 6 — Run it again
+### Step 6: Run it again
 
-After any module finishes, you're returned to the menu automatically — you
-can run another module, or the same one again, without restarting the
+After any module finishes, you're returned to the menu automatically. You can run another module, or the same one again, without restarting the
 script. Only choosing `[0]` or pressing `Ctrl+C` will actually exit.
 
----
-
-### Quick Reference
-
-| You want to... | Do this |
-|---|---|
-| Watch for ARP spoofing | Menu option `1`, pick a duration |
-| Watch for ICMP redirect spoofing | Menu option `2`, pick a duration |
-| Check if a domain's DNS is being tampered with | Menu option `3`, type a domain |
-| Run everything at once | Menu option `4` |
-| See past results | `cat logs/report_<timestamp>.log` |
-| Stop the tool | Menu option `0`, or `Ctrl+C` |
 
 ## 4. Example Output
 
@@ -317,6 +346,7 @@ Network interface to monitor [default eth0]: wlan9
 3. Run the detector: `sudo ./netspoof_detector.sh`, pick option 1 (ARP), 30s window.
 4. In a second Kali terminal, generate a real ARP-spoof attack against your
    own lab gateway/Metasploitable2 (dsniff package: `sudo apt install dsniff`):
+
    ```bash
    sudo arpspoof -i eth0 -t <metasploitable_ip> <gateway_ip>
    ```
@@ -343,13 +373,13 @@ demo/screenshot, make your own system resolver lie about one test domain
 using `dnsmasq`, while the trusted resolver (`1.1.1.1`) still returns the
 real answer.
 
-**Step 1 — Install dnsmasq:**
+**Step 1: Install dnsmasq:**
 ```bash
 sudo apt update
 sudo apt install dnsmasq
 ```
 
-**Step 2 — Create a fake DNS rule for a test domain:**
+**Step 2: Create a fake DNS rule for a test domain:**
 ```bash
 echo "address=/example.com/6.6.6.6" | sudo tee /etc/dnsmasq.d/spoof-test.conf
 ```
@@ -357,18 +387,20 @@ This tells dnsmasq to answer `6.6.6.6` (a fake IP) for `example.com`. Paste
 the whole line as-is — don't type `dnsmasq` before it, or you'll get a
 "junk found in command line" error and the file won't be created.
 
-**Step 3 — Restart dnsmasq to load the rule:**
+**Step 3: Restart dnsmasq to load the rule:**
 ```bash
 sudo systemctl restart dnsmasq
 ```
 
-**Step 4 — Verify the fake answer is being served:**
+**Step 4: Verify the fake answer is being served:**
 ```bash
 dig example.com @127.0.0.1
 ```
 Confirm `6.6.6.6` appears in the `ANSWER SECTION` before continuing.
 
-**Step 5 — Point your system resolver at dnsmasq (localhost).** First save
+**Step 5: Point your system resolver at dnsmasq (localhost).** 
+
+First save
 what's currently in `/etc/resolv.conf` so you can restore it later:
 ```bash
 cat /etc/resolv.conf
@@ -378,7 +410,7 @@ Then overwrite it:
 sudo bash -c 'echo "nameserver 127.0.0.1" > /etc/resolv.conf'
 ```
 
-**Step 6 — Run the detector and choose option 3:**
+**Step 6: Run the detector and choose option 3:**
 ```bash
 sudo ./netspoof_detector.sh
 ```
@@ -395,7 +427,9 @@ You should now see:
 Exit with option `0` and `cat` the saved `logs/report_<timestamp>.log` file
 as evidence for your demo/report.
 
-**Step 7 — Clean up afterward** so the VM's DNS goes back to normal:
+**Step 7: Clean up afterward** 
+
+Make sure to clean up so the VM's DNS goes back to normal:
 ```bash
 sudo rm /etc/dnsmasq.d/spoof-test.conf
 sudo systemctl restart dnsmasq
@@ -409,6 +443,23 @@ dig example.com
 cat /etc/resolv.conf
 ```
 
+## Example
+
+## Running ARP Spoof Monitor
+
+![](./Output%20Images/ARP_Spoof.png)
+
+### Running ICMP Redirect Monitor
+
+![](./Output%20Images/ICMP_Redirect.png)
+
+### Running DNS Cross-check
+![alt text](./Output%20Images/image-1.png)
+
+### Running Option 4
+![alt text](image.png)
+
+
 ## References
 
 - `man tcpdump`, `man dig`, `man arpspoof`
@@ -416,3 +467,4 @@ cat /etc/resolv.conf
 - Nmap/Security tooling docs: nmap.org/book
 - dsniff/arpspoof/dnsspoof: https://www.monkey.org/~dugsong/dsniff/
 - Ettercap documentation: https://www.ettercap-project.org/
+- Claude by Antropic AI (Debugging and testing)

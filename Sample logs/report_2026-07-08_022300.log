@@ -1,0 +1,4 @@
+[INFO]  02:23:09 ARP monitor started on 'eth0' for 30s (baseline: 0 known bindings)
+[INFO]  02:23:39 New binding learned: 192.168.134.2 -> 00:50:56:fa:37:3d
+[INFO]  02:23:39 New binding learned: 192.168.134.134 -> 00:0c:29:03:e5:c0
+[INFO]  02:23:39 ARP monitor finished. New bindings: 2, Flap alerts: 0

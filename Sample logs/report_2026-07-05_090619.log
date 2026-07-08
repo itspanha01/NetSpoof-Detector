@@ -1,0 +1,7 @@
+[INFO]  09:06:33 ARP monitor started on 'eth0' for 40s (baseline: 0 known bindings)
+[INFO]  09:07:13 New binding learned: 192.168.134.2 -> 00:0c:29:80:85:94
+[ALERT] 09:07:13 ARP SPOOF SUSPECTED: 192.168.134.2 was 00:0c:29:80:85:94, now claimed by 00:50:56:fa:37:3d
+[ALERT] 09:07:13 ARP SPOOF SUSPECTED: 192.168.134.2 was 00:50:56:fa:37:3d, now claimed by 00:0c:29:80:85:94
+[ALERT] 09:07:13 MAC FLAPPING for 192.168.134.2: 2 different MACs seen in 40s
+[INFO]  09:07:13 ARP monitor finished. New bindings: 1, Flap alerts: 2
+[INFO]  09:16:32 Exiting. Report saved to /home/kali/CYBR352/Final Project/Script1/Bash-Scripting/CYBR352_Project_Sopanha/logs/report_2026-07-05_090619.log

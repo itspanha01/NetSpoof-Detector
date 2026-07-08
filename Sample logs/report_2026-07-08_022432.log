@@ -1,0 +1,5 @@
+[INFO]  02:24:38 ARP monitor started on 'eth0' for 30s (baseline: 0 known bindings)
+[INFO]  02:25:08 New binding learned: 192.168.134.2 -> 00:0c:29:80:85:94
+[INFO]  02:25:08 New binding learned: 192.168.134.134 -> 00:0c:29:03:e5:c0
+[INFO]  02:25:08 ARP monitor finished. New bindings: 2, Flap alerts: 0
+[INFO]  02:25:17 Exiting. Report saved to /home/kali/CYBR352/Final Project/Script1/Bash-Scripting/CYBR352_Project_Sopanha/logs/report_2026-07-08_022432.log

@@ -1,0 +1,3 @@
+[INFO]  09:20:19 ARP monitor started on 'eth0' for 40s (baseline: 1 known bindings)
+[INFO]  09:20:59 ARP monitor finished. New bindings: 0, Flap alerts: 0
+[INFO]  09:21:27 Exiting. Report saved to /home/kali/CYBR352/Final Project/Script1/Bash-Scripting/CYBR352_Project_Sopanha/logs/report_2026-07-05_092007.log

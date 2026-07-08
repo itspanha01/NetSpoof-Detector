@@ -1,0 +1,6 @@
+[INFO]  06:17:27 DHCP monitor started on 'eth0' for 50s
+[INFO]  06:18:17 Single DHCP server observed: IP (normal)
+[INFO]  06:18:39 DHCP monitor started on 'eth0' for 60s
+[INFO]  06:19:39 Single DHCP server observed: IP (normal)
+[INFO]  06:34:53 DHCP monitor started on 'eth0' for 60s
+[INFO]  06:35:53 Single DHCP server observed: IP (normal)

@@ -1,0 +1,9 @@
+[INFO]  10:15:10 DNS monitor started on 'eth0' for 60s (passive mode)
+[INFO]  10:16:11 DNS passive monitor finished.
+[INFO]  10:16:31 DNS monitor started on 'eth0' for 60s (passive mode)
+[INFO]  10:17:31 DNS passive monitor finished.
+[INFO]  10:19:22 DNS monitor started on 'eth0' for 40s (passive mode)
+[INFO]  10:20:02 DNS passive monitor finished.
+[INFO]  10:20:47 DNS monitor started on 'eth0' for 40s (passive mode)
+[INFO]  10:21:27 DNS passive monitor finished.
+[INFO]  10:22:28 Exiting. Report saved to /home/kali/CYBR352/Final Project/Script1/Bash-Scripting/CYBR352_Project_Sopanha/logs/report_2026-07-07_101236.log

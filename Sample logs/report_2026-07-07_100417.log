@@ -1,0 +1,4 @@
+[INFO]  10:04:59 ICMP Redirect monitor started on 'eth0' for 30s
+[ALERT] 10:05:30 ICMP REDIRECT SPOOF SUSPECTED: 1 redirect message(s) seen:
+[ALERT] 10:05:30    - 10:05:18.503640 IP 192.168.134.254 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[INFO]  10:11:16 Exiting. Report saved to /home/kali/CYBR352/Final Project/Script1/Bash-Scripting/CYBR352_Project_Sopanha/logs/report_2026-07-07_100417.log

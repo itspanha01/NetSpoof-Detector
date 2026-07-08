@@ -1,0 +1,9 @@
+[INFO]  06:00:13 DHCP monitor started on 'eth0' for 30s
+[INFO]  06:00:43 Single DHCP server observed: IP (normal)
+[INFO]  06:00:55 DHCP monitor started on 'eth0' for 40s
+[INFO]  06:01:35 Single DHCP server observed: IP (normal)
+[INFO]  06:03:34 DHCP monitor started on 'eth0' for 50s
+[INFO]  06:04:24 Single DHCP server observed: IP (normal)
+[INFO]  06:13:56 DHCP monitor started on 'eth0' for 60s
+[INFO]  06:14:56 Single DHCP server observed: IP (normal)
+[INFO]  06:16:32 Exiting. Report saved to /home/kali/CYBR352/Final Project/Script1/Bash-Scripting/CYBR352_Project_Sopanha/logs/report_2026-07-07_055956.log

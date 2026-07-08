@@ -1,0 +1,41 @@
+[INFO]  23:29:46 ARP monitor started on 'eth0' for 30s (baseline: 1 known bindings)
+[ALERT] 23:30:16 ARP SPOOF SUSPECTED: 192.168.134.2 was 00:0c:29:80:85:94, now claimed by 00:50:56:fa:37:3d
+[ALERT] 23:30:16 ARP SPOOF SUSPECTED: 192.168.134.2 was 00:50:56:fa:37:3d, now claimed by 00:0c:29:80:85:94
+[ALERT] 23:30:16 MAC FLAPPING for 192.168.134.2: 2 different MACs seen in 30s
+[INFO]  23:30:16 ARP monitor finished. New bindings: 0, Flap alerts: 2
+[INFO]  23:32:26 ICMP Redirect monitor started on 'eth0' for 30s
+[ALERT] 23:32:56 ICMP REDIRECT SPOOF SUSPECTED: 30 redirect message(s) seen:
+[ALERT] 23:32:56    - 23:32:26.830129 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:27.830366 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:28.830607 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:29.830883 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:30.831335 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:31.831654 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:32.832007 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:33.832377 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:34.832654 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:35.832921 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:36.833250 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:37.833607 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:38.833915 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:39.834174 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:40.834528 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:41.834803 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:42.835123 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:43.835389 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:44.835699 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:45.836024 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:46.836303 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:47.836576 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:48.836918 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:49.837187 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:50.837472 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:51.837734 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:52.837985 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:53.838262 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:54.838540 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[ALERT] 23:32:56    - 23:32:55.838847 IP 192.168.134.2 > 192.168.134.134: ICMP redirect 5.6.7.8 to net 0.0.0.0, length 92
+[INFO]  23:34:39 Cross-checking 'example.com' against system resolver vs. trusted resolver (1.1.1.1)
+[INFO]  23:34:39 System resolver  -> 104.20.23.154,172.66.147.243,
+[INFO]  23:34:39 Trusted resolver -> 104.20.23.154,172.66.147.243,
+[INFO]  23:34:39 No mismatch. 'example.com' resolves consistently.
