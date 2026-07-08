@@ -457,7 +457,7 @@ cat /etc/resolv.conf
 ![alt text](./Output%20Images/image-1.png)
 
 ### Running Option 4
-![alt text](image.png)
+![alt text](./Output%20Images/image.png)
 
 
 ## References
