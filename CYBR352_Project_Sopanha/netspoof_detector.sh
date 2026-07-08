@@ -199,11 +199,8 @@ arp_monitor() {
 
 # Module 2: ICMP Redirect Monitor
 
-# Sniffs for ICMP Redirect messages (type 5). Legitimate flat/lab networks
-# essentially never generate these -- redirects are a router-to-host hint for
-# more efficient routing -- so any occurrence during the window is treated as
-# a forged redirect attempting to reroute a victim's traffic through an
-# attacker-controlled host.
+# Sniffs for ICMP Redirect messages (type 5)
+
 icmp_redirect_monitor() {
     local iface="$1" duration="$2"
     require_root

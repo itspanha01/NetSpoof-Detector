@@ -335,6 +335,80 @@ Network interface to monitor [default eth0]: wlan9
 **Ethical use only**: only run these attacks against systems/networks you own
 or are explicitly authorized to test (your own lab VMs).
 
+### 6.1 Triggering a real DNS Spoofing `[ALERT]` (Option 3)
+
+By default, option 3 usually shows `No mismatch` because your resolver isn't
+being tampered with. To actually see the `[ALERT] DNS MISMATCH` line for a
+demo/screenshot, make your own system resolver lie about one test domain
+using `dnsmasq`, while the trusted resolver (`1.1.1.1`) still returns the
+real answer.
+
+**Step 1 — Install dnsmasq:**
+```bash
+sudo apt update
+sudo apt install dnsmasq
+```
+
+**Step 2 — Create a fake DNS rule for a test domain:**
+```bash
+echo "address=/example.com/6.6.6.6" | sudo tee /etc/dnsmasq.d/spoof-test.conf
+```
+This tells dnsmasq to answer `6.6.6.6` (a fake IP) for `example.com`. Paste
+the whole line as-is — don't type `dnsmasq` before it, or you'll get a
+"junk found in command line" error and the file won't be created.
+
+**Step 3 — Restart dnsmasq to load the rule:**
+```bash
+sudo systemctl restart dnsmasq
+```
+
+**Step 4 — Verify the fake answer is being served:**
+```bash
+dig example.com @127.0.0.1
+```
+Confirm `6.6.6.6` appears in the `ANSWER SECTION` before continuing.
+
+**Step 5 — Point your system resolver at dnsmasq (localhost).** First save
+what's currently in `/etc/resolv.conf` so you can restore it later:
+```bash
+cat /etc/resolv.conf
+```
+Then overwrite it:
+```bash
+sudo bash -c 'echo "nameserver 127.0.0.1" > /etc/resolv.conf'
+```
+
+**Step 6 — Run the detector and choose option 3:**
+```bash
+sudo ./netspoof_detector.sh
+```
+```
+Choose an option: 3
+Domain to check (e.g. example.com): example.com
+```
+You should now see:
+```
+[INFO]  System resolver  -> 6.6.6.6,
+[INFO]  Trusted resolver -> 93.184.216.34,
+[ALERT] DNS MISMATCH for 'example.com': system resolver disagrees with trusted resolver.
+```
+Exit with option `0` and `cat` the saved `logs/report_<timestamp>.log` file
+as evidence for your demo/report.
+
+**Step 7 — Clean up afterward** so the VM's DNS goes back to normal:
+```bash
+sudo rm /etc/dnsmasq.d/spoof-test.conf
+sudo systemctl restart dnsmasq
+sudo systemctl stop dnsmasq
+sudo systemctl disable dnsmasq
+sudo systemctl restart NetworkManager
+```
+Verify DNS is back to normal:
+```bash
+dig example.com
+cat /etc/resolv.conf
+```
+
 ## References
 
 - `man tcpdump`, `man dig`, `man arpspoof`
