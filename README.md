@@ -1,4 +1,4 @@
-# CYBR 352 - Final Project
+# CYBR352 - Final Project
 
 ## Team Memebers: 
 - Thai Sopanha
