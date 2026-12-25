@@ -1,10 +1,3 @@
-# CYBR352 - Final Project
-
-## Team Memebers: 
-- Thai Sopanha
-- Tith Thearaseth
--  Hor Thailong
-
 ## 1. Overview
 
 `netspoof_detector.sh` is a Bash tool that passively monitors a local network
